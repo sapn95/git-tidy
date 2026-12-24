@@ -81,7 +81,9 @@ conflicts, rather than leaving a half-applied rebase behind, but it does rewrite
 commit ids — the originals stay reachable through the reflog.
 
 The default branch is whatever the remote's own `HEAD` points at, not a hardcoded
-`main`. A repo whose worktree has uncommitted changes stays on its branch.
+`main`. A repo whose worktree has uncommitted changes stays on its branch. A
+default branch whose name starts with a dash is refused: git would read it as an
+option, so the repository is reported and left where it is.
 
 ### prune
 

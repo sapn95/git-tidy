@@ -1850,7 +1850,39 @@ def default_branch(git: Git, cfg: dict[str, Any], readonly: bool = False) -> str
 
     Asks the remote's own HEAD first, because a repo may well not use `main`, and
     guessing wrong means checking out the wrong branch everywhere.
+
+    Never a name git would read as an option: see reads_as_an_option. A
+    repository whose trunk is called that has no trunk as far as this tool
+    goes. Sync and prune guess no other branch in its place; doctor --fix goes
+    on to _local_trunk, as it does whenever the remote names no usable trunk.
     """
+    named = _named_default_branch(git, cfg, readonly)
+    return None if named is None or reads_as_an_option(named) else named
+
+
+def reads_as_an_option(name: str) -> bool:
+    """Whether git would take this branch name for an option.
+
+    The trunk's name comes from the remote: it is whatever
+    refs/remotes/<remote>/HEAD points at, and a server accepts
+    refs/heads/-Cdevelop and refs/heads/--orphan=x. `git switch` takes its
+    branch as a bare argument, so the first of those force-reset the local
+    `develop` to wherever HEAD was and the second left an empty working tree on
+    an unborn branch, both reported as an ordinary switch.
+
+    Refused here, where the name comes in, rather than escaped at each command
+    that receives it. `git branch` and `git switch --create` both answer "is
+    not a valid branch name" to such a name, so the switch this tool makes
+    could never have created it. What is given up is the one checkout that can
+    sit on such a branch: `git clone` does create it, from a remote whose
+    default branch is called that, and that clone is now reported and no
+    longer fast-forwarded.
+    """
+    return name.startswith("-")
+
+
+def _named_default_branch(git: Git, cfg: dict[str, Any], readonly: bool) -> str | None:
+    """The trunk as the configuration or the remote names it, usable or not."""
     configured = cfg["default_branch"]
     if configured != "auto":
         return str(configured)
@@ -1882,6 +1914,24 @@ def _cached_head(git: Git, remote: str) -> str | None:
     head = git.out("symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD", check=False)
     prefix = f"refs/remotes/{remote}/"
     return head[len(prefix) :] if head.startswith(prefix) else None
+
+
+def _why_no_default_branch(git: Git, sync: dict[str, Any]) -> str:
+    """What to say about a repository default_branch found no trunk for.
+
+    A name that was refused is said out loud. "no default branch found" for a
+    remote whose HEAD plainly names one would send somebody looking for a
+    missing branch, when the branch is there and its name is the problem.
+    """
+    # readonly: default_branch has just asked the remote where it was allowed
+    # to, so this reads the answer it left behind and goes nowhere.
+    named = _named_default_branch(git, sync, readonly=True)
+    if named is not None and reads_as_an_option(named):
+        return (
+            f"no usable default branch: {named!r} starts with a dash, "
+            "which git would read as an option"
+        )
+    return "no default branch found"
 
 
 def is_dirty(git: Git) -> bool:
@@ -1999,7 +2049,7 @@ def _sync_from(
 
     branch = default_branch(git, sync, readonly=decider.dry)
     if branch is None:
-        actions.append(Action("sync", name, "-", "no default branch found", skipped=True))
+        actions.append(Action("sync", name, "-", _why_no_default_branch(git, sync), skipped=True))
         return actions
 
     target = f"{remote}/{branch}"
@@ -5298,6 +5348,10 @@ def _local_trunk(git: Git, sync: dict[str, Any]) -> str | None:
     in it is pushed anywhere, and sync leaves it alone, so it stays detached.
     """
     for candidate in sync["default_branch_candidates"]:
+        # The same refusal default_branch makes: the name found here is handed
+        # to `git switch` just as that one is.
+        if reads_as_an_option(str(candidate)):
+            continue
         if git.ok("show-ref", "--verify", "--quiet", f"refs/heads/{candidate}"):
             return str(candidate)
     return None
@@ -5881,9 +5935,13 @@ NOT_HELD_BACK = (
     "staying on",
 )
 REASONS: tuple[tuple[str, str], ...] = (
-    # First, and deliberately: "declined: switch from detached HEAD" is about
-    # the answer, not about the HEAD. Every other needle here describes a state
-    # the tool found; this one describes what the person said.
+    # Before everything else, because this line quotes a name the remote
+    # chose, and a default branch called `-diverged` or `--declined` would
+    # otherwise be counted under whichever needle below its name contains.
+    ("no usable default branch", "no usable default branch"),
+    # First of the rest, and deliberately: "declined: switch from detached
+    # HEAD" is about the answer, not about the HEAD. Every other needle here
+    # describes a state the tool found; this one describes what the person said.
     ("declined", "declined at the prompt"),
     ("uncommitted work on it", "detached HEADs with uncommitted work on them"),
     ("uncommitted changes", "uncommitted changes — left on their branch"),
