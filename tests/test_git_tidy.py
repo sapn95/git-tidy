@@ -606,6 +606,85 @@ def test_default_branch_can_be_forced(workspace: Path):
     assert gt.default_branch(gt.Git(workspace / "repo"), cfg) == "release"
 
 
+def rename_the_remote_default_branch(remote: Path, name: str) -> None:
+    """What the owner of a remote can do to it: a new default branch, the old one gone."""
+    git(remote, "update-ref", f"refs/heads/{name}", "refs/heads/main")
+    git(remote, "symbolic-ref", "HEAD", f"refs/heads/{name}")
+    git(remote, "update-ref", "-d", "refs/heads/main")
+
+
+@pytest.mark.parametrize("hostile", ["-Cdevelop", "--orphan=x", "-"])
+def test_a_default_branch_named_like_an_option_is_never_handed_to_git(
+    workspace: Path, remote: Path, hostile: str
+):
+    """The trunk's name is the remote's to choose, and git reads a dash as an option.
+
+    `git switch -Cdevelop` force-resets the local develop to HEAD, and
+    `git switch --orphan=x` empties the working tree onto an unborn branch.
+    Both were reported as "switched from main", with exit 0.
+    """
+    repo = workspace / "repo"
+    git(repo, "switch", "-q", "-c", "develop")
+    commit(repo, "one.txt")
+    commit(repo, "two.txt")
+    unpushed = git(repo, "rev-parse", "refs/heads/develop")
+    git(repo, "switch", "-q", "main")
+    rename_the_remote_default_branch(remote, hostile)
+
+    actions = gt.sync_repo(repo, "repo", config(), run())
+
+    assert git(repo, "rev-parse", "refs/heads/develop") == unpushed
+    assert gt.current_branch(gt.Git(repo)) == "main"
+    assert (repo / "README.md").read_text(encoding="utf-8") == "hello\n"
+    assert git(repo, "status", "--porcelain") == ""
+    assert not any(a.kind in ("switch", "stash+switch") for a in actions)
+    said = [a.detail for a in actions if a.kind == "sync"]
+    assert said == [
+        f"no usable default branch: {hostile!r} starts with a dash, "
+        "which git would read as an option"
+    ]
+    assert all(a.skipped for a in actions if a.kind == "sync")
+
+
+def test_a_default_branch_named_like_an_option_is_no_trunk_at_all(workspace: Path, remote: Path):
+    """Refused where the name comes in, so nothing downstream ever holds it."""
+    repo = workspace / "repo"
+    rename_the_remote_default_branch(remote, "-Cdevelop")
+    git(repo, "fetch", "-q", "--prune", "origin")
+    git(repo, "remote", "set-head", "origin", "--auto")
+    assert git(repo, "symbolic-ref", "refs/remotes/origin/HEAD") == "refs/remotes/origin/-Cdevelop"
+
+    assert gt.default_branch(gt.Git(repo), config()["sync"], readonly=True) is None
+    # Configured by hand is refused the same way: it reaches the same command.
+    forced = config(sync={"default_branch": "--orphan=x"})["sync"]
+    assert gt.default_branch(gt.Git(repo), forced) is None
+    # No other branch is guessed in its place, although origin/-Cdevelop is the
+    # only remote branch left and `main` is a configured candidate.
+    assert gt.default_branch(gt.Git(repo), config()["sync"]) is None
+
+
+def test_a_missing_default_branch_is_still_called_missing(workspace: Path):
+    """The wording for a refused name must not leak onto the ordinary case."""
+    repo = workspace / "repo"
+    git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    git(repo, "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+    sync = config(sync={"default_branch_candidates": ["nowhere"]})["sync"]
+    assert gt._why_no_default_branch(gt.Git(repo), sync) == "no default branch found"
+
+
+def test_doctor_fix_does_not_go_back_to_a_branch_named_like_an_option(workspace: Path):
+    """--fix switches too, and takes its trunk from the same two places.
+
+    A local branch of such a name needs plumbing to exist at all. Listed as a
+    candidate it was still handed to `git switch` as it stood.
+    """
+    repo = workspace / "repo"
+    git(repo, "remote", "remove", "origin")
+    git(repo, "update-ref", "refs/heads/--detach", "refs/heads/main")
+    sync = config(sync={"default_branch_candidates": ["--detach", "main"]})["sync"]
+    assert gt._local_trunk(gt.Git(repo), sync) == "main"
+
+
 def test_sync_rejects_an_unknown_switch_policy(workspace: Path):
     repo = workspace / "repo"
     git(repo, "switch", "-q", "-c", "side")
