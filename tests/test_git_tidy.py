@@ -854,6 +854,120 @@ def test_prune_keeps_a_branch_checked_out_while_the_prompt_waited(
     assert gt._reason_of(actions[0].detail) == "branches a worktree still has checked out"
 
 
+def make_merged_gone_branch_under_work(repo: Path, remote: Path, name: str) -> str:
+    """Like make_merged_gone_branch, with two commits and the checkout left on the branch."""
+    git(repo, "branch", "wip")
+    git(repo, "switch", "-q", "-c", name)
+    commit(repo, f"{name}-one.txt")
+    commit(repo, f"{name}-two.txt")
+    git(repo, "push", "-q", "-u", "origin", name)
+    tip = git(repo, "rev-parse", "HEAD")
+    git(remote, "update-ref", "refs/heads/main", tip)
+    git(remote, "branch", "-D", name)
+    git(repo, "fetch", "-q", "--prune", "origin")
+    return tip
+
+
+def stop_in_a_rebase(checkout: Path) -> None:
+    """Replay the last commit and stop after it, as an `edit` or a failed `exec` does."""
+    stopped = subprocess.run(
+        ["git", "-C", str(checkout), "rebase", "--force-rebase", "--exec", "false", "HEAD~1"],
+        check=False,
+        capture_output=True,
+        env={**os.environ, **GIT_ENV},
+    )
+    assert stopped.returncode != 0
+    assert gt.current_branch(gt.Git(checkout)) == ""  # detached, as far as anybody can see
+
+
+@pytest.mark.parametrize("mode", [gt.DRY, gt.AUTO])
+def test_prune_keeps_a_branch_that_is_being_rebased(workspace: Path, remote: Path, mode: str):
+    """git refuses to delete it, and so must a deletion that does not go through git's.
+
+    The checkout is detached while the rebase runs, so nothing that asks which
+    branch is checked out sees it. Deleted here, the rebase ended with "could
+    not update refs/heads/feature" and its reworked commits on no branch.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    stop_in_a_rebase(repo)
+
+    actions = gt.prune_branches(repo, "repo", config(), run(mode))
+
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {repo}, which is in the middle of a rebase", True)
+    ]
+    assert gt._reason_of(actions[0].detail) == "branches a worktree still has checked out"
+    git(repo, "rebase", "--continue")
+    assert gt.current_branch(gt.Git(repo)) == "feature"
+
+
+def test_prune_keeps_a_branch_a_linked_worktree_is_rebasing(workspace: Path, remote: Path):
+    """The same from next door: prune runs in the main checkout, the rebase in a worktree."""
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    git(repo, "switch", "-q", "wip")
+    linked = workspace / "wt-feature"
+    git(repo, "worktree", "add", "-q", str(linked), "feature")
+    stop_in_a_rebase(linked)
+    assert gt._checked_out_elsewhere(gt.Git(repo), "feature") is None
+
+    actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {linked}, which is in the middle of a rebase", True)
+    ]
+    git(linked, "rebase", "--continue")
+    assert gt.current_branch(gt.Git(linked)) == "feature"
+
+
+@pytest.mark.parametrize("forced", [False, True])
+def test_prune_keeps_a_branch_that_is_being_bisected(workspace: Path, remote: Path, forced: bool):
+    """`git bisect reset` goes back to the branch the bisect started on, if it is still there.
+
+    With --force as well: git's own deletion refuses there, and a branch
+    somebody is working on is a branch to keep, not an error.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    git(repo, "bisect", "start")
+    git(repo, "bisect", "bad")
+    git(repo, "bisect", "good", "wip")
+    assert gt.current_branch(gt.Git(repo)) == ""
+    cfg = config(branches={"require_merged": not forced})
+
+    actions = gt.prune_branches(repo, "repo", cfg, run(), fetched=True)
+
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {repo}, which is in the middle of a bisect", True)
+    ]
+    git(repo, "bisect", "reset")
+    assert gt.current_branch(gt.Git(repo)) == "feature"
+
+
+def test_prune_keeps_a_branch_when_git_cannot_say_who_holds_it(
+    workspace: Path, remote: Path, monkeypatch
+):
+    """A question git failed to answer is not the answer "nobody"."""
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+    real = gt.Git.run
+
+    def no_worktree_list(self, *args, check=True):
+        if args[:2] == ("worktree", "list"):
+            return subprocess.CompletedProcess(args, 128, "", "fatal: could not read")
+        return real(self, *args, check=check)
+
+    monkeypatch.setattr(gt.Git, "run", no_worktree_list)
+    actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert "refs/heads/feature" in local_branches(repo)
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", "kept: git could not list the worktrees, so one of them may hold it", True)
+    ]
+    assert gt._reason_of(actions[0].detail) == "branches a worktree still has checked out"
+
+
 def test_prune_never_measures_the_trunk_against_itself(workspace: Path, remote: Path):
     """A branch is always contained in itself, which proves nothing about it.
 

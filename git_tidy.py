@@ -2845,7 +2845,7 @@ def _consider_branches(
         if any(fnmatch.fnmatch(branch.name, pattern) for pattern in rules["keep"]):
             continue
         if branch.name == head:
-            continue  # git refuses to delete the checked-out branch anyway
+            continue  # never the checked-out branch; _in_use_now asks again later
         if branch.gone and rules["prune_gone"]:
             reason = "upstream gone"
         elif branch.local_only and rules["prune_local_only"]:
@@ -2859,6 +2859,14 @@ def _consider_branches(
         kept = _why_keep(git, branch, trunk, remote, reason, rules, fetched)
         if kept is not None:
             actions.append(Action("branch", name, branch.name, kept, skipped=True))
+            continue
+
+        # Asked before the branch is proposed, so that a dry run says what
+        # the apply will do, and for --force as well: nothing is wrong with a
+        # branch somebody is working on, and git's refusal would be an error.
+        busy = _worktree_busy_with(git, branch.name)
+        if busy is not None:
+            actions.append(Action("branch", name, branch.name, busy, skipped=True))
             continue
 
         # A branch checked out in a linked worktree cannot be deleted either.
@@ -3159,13 +3167,64 @@ def _in_use_now(git: Git, branch: str) -> str | None:
     `git branch --delete` asks this itself. _delete_at does not go through it,
     so the question is put here, at the last moment before the deletion: a
     branch checked out since it was listed would otherwise leave that checkout
-    on a branch that does not exist.
+    on a branch that does not exist. A rebase or a bisect of the branch counts
+    as a checkout of it, as it does for git.
     """
+    if not _worktrees(git):
+        # There is always one, the main working tree. An empty list is git
+        # failing to answer, and "nobody holds it" is not what that means:
+        # git's own deletion would have failed with it.
+        return "kept: git could not list the worktrees, so one of them may hold it"
     # One wording for both, and the one _worktree_in_the_way uses, so the
     # summary files them where it files every other branch a checkout holds.
     here = git.path if current_branch(git) == branch else None
     where = here or _checked_out_elsewhere(git, branch)
-    return None if where is None else f"in use by the worktree at {where}"
+    if where is not None:
+        return f"in use by the worktree at {where}"
+    return _worktree_busy_with(git, branch)
+
+
+def _worktree_busy_with(git: Git, branch: str) -> str | None:
+    """Why a branch stays because a worktree is rebasing or bisecting it, or None.
+
+    `git branch --delete` refuses such a branch ("used by worktree at ...").
+    `git worktree list` shows that worktree as detached, so neither
+    current_branch nor _checked_out_elsewhere sees it, and update-ref does
+    not ask. Deleted under it, the rebase ends with "could not update
+    refs/heads/<branch>", its reworked commits on no branch, and `git bisect
+    reset` has no branch to go back to.
+
+    The files are the ones git reads for the same question: the branch a
+    rebase is replaying, under either backend, the branches a rebase with
+    --update-refs is going to move, and the branch a bisect was started on.
+    """
+    ref = f"refs/heads/{branch}"
+    for where, _ in _worktrees(git):
+        there = Git(Path(where), timeout=git.timeout)
+        git_dir = there.out("rev-parse", "--absolute-git-dir", check=False)
+        if not git_dir:
+            # Its directory is gone, and whatever was running there with it.
+            continue
+        state = Path(git_dir)
+        rebasing = (
+            _lines_of(state / "rebase-merge" / "head-name")
+            + _lines_of(state / "rebase-apply" / "head-name")
+            + _lines_of(state / "rebase-merge" / "update-refs")
+        )
+        if ref in rebasing:
+            return f"in use by the worktree at {where}, which is in the middle of a rebase"
+        # A bisect writes the name as it was given: `feature`, not the ref.
+        if {branch, ref} & set(_lines_of(state / "BISECT_START")):
+            return f"in use by the worktree at {where}, which is in the middle of a bisect"
+    return None
+
+
+def _lines_of(path: Path) -> list[str]:
+    """The lines of one of git's small state files, or none when it is not there."""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
 
 
 def _delete_at(git: Git, branch: str, tip: str) -> subprocess.CompletedProcess[str]:
@@ -3199,6 +3258,9 @@ def _delete_at(git: Git, branch: str, tip: str) -> subprocess.CompletedProcess[s
         # to the next branch somebody creates under this name, which would
         # then be marked [gone] from its first commit. There is no section for
         # a branch that never tracked anything, and git says so; that is fine.
+        # Not looked at for another reason too: a second worker on the same ref
+        # store can hold the config lock at this moment, and the section then
+        # stays. git's own deletion only warns there as well.
         git.run("config", "--remove-section", f"branch.{branch}", check=False)
     return result
 
@@ -6002,6 +6064,7 @@ REASONS: tuple[tuple[str, str], ...] = (
     ("checked out in the worktree", "detached HEADs whose trunk another worktree holds"),
     ("in use by the main working tree", "branches the main working tree has checked out"),
     ("in use by the worktree", "branches a worktree still has checked out"),
+    ("could not list the worktrees", "branches a worktree still has checked out"),
     ("uncommitted work in", "submodules with uncommitted work"),
     ("would be replaced", "a local file the incoming commits would overwrite"),
     ("kept: contains", "directories holding something that must not go"),
