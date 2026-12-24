@@ -1852,8 +1852,9 @@ def default_branch(git: Git, cfg: dict[str, Any], readonly: bool = False) -> str
     guessing wrong means checking out the wrong branch everywhere.
 
     Never a name git would read as an option: see reads_as_an_option. A
-    repository whose trunk is called that has no trunk as far as this tool goes,
-    and no other branch is guessed in its place.
+    repository whose trunk is called that has no trunk as far as this tool
+    goes. Sync and prune guess no other branch in its place; doctor --fix goes
+    on to _local_trunk, as it does whenever the remote names no usable trunk.
     """
     named = _named_default_branch(git, cfg, readonly)
     return None if named is None or reads_as_an_option(named) else named
@@ -1870,9 +1871,12 @@ def reads_as_an_option(name: str) -> bool:
     an unborn branch, both reported as an ordinary switch.
 
     Refused here, where the name comes in, rather than escaped at each command
-    that receives it. Nothing is lost by that: `git branch` and `git switch
-    --create` both answer "is not a valid branch name" to such a name, so the
-    switch this tool makes could never have checked it out.
+    that receives it. `git branch` and `git switch --create` both answer "is
+    not a valid branch name" to such a name, so the switch this tool makes
+    could never have created it. What is given up is the one checkout that can
+    sit on such a branch: `git clone` does create it, from a remote whose
+    default branch is called that, and that clone is now reported and no
+    longer fast-forwarded.
     """
     return name.startswith("-")
 
@@ -5931,9 +5935,13 @@ NOT_HELD_BACK = (
     "staying on",
 )
 REASONS: tuple[tuple[str, str], ...] = (
-    # First, and deliberately: "declined: switch from detached HEAD" is about
-    # the answer, not about the HEAD. Every other needle here describes a state
-    # the tool found; this one describes what the person said.
+    # Before everything else, because this line quotes a name the remote
+    # chose, and a default branch called `-diverged` or `--declined` would
+    # otherwise be counted under whichever needle below its name contains.
+    ("no usable default branch", "no usable default branch"),
+    # First of the rest, and deliberately: "declined: switch from detached
+    # HEAD" is about the answer, not about the HEAD. Every other needle here
+    # describes a state the tool found; this one describes what the person said.
     ("declined", "declined at the prompt"),
     ("uncommitted work on it", "detached HEADs with uncommitted work on them"),
     ("uncommitted changes", "uncommitted changes — left on their branch"),
@@ -5984,7 +5992,6 @@ REASONS: tuple[tuple[str, str], ...] = (
     ("detached", "detached HEAD"),
     ("remote branch missing", "no usable default branch"),
     ("no default branch", "no usable default branch"),
-    ("no usable default branch", "no usable default branch"),
     # Last, and after every needle a kept-reason can match: this message starts
     # with one of those reasons, which is the more useful of the two.
     (

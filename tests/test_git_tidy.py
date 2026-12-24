@@ -665,6 +665,16 @@ def test_a_default_branch_named_like_an_option_is_no_trunk_at_all(workspace: Pat
     assert gt.default_branch(gt.Git(repo), config()["sync"]) is None
 
 
+@pytest.mark.parametrize("hostile", ["-diverged", "-detached", "--declined", "-unreadable"])
+def test_the_summary_is_not_steered_by_the_name_the_remote_chose(hostile: str):
+    """The line quotes the refused name, and the summary sorts lines by what they contain."""
+    line = (
+        f"no usable default branch: {hostile!r} starts with a dash, "
+        "which git would read as an option"
+    )
+    assert gt._reason_of(line) == "no usable default branch"
+
+
 def test_a_missing_default_branch_is_still_called_missing(workspace: Path):
     """The wording for a refused name must not leak onto the ordinary case."""
     repo = workspace / "repo"
