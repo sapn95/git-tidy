@@ -717,6 +717,115 @@ def test_submodules_are_left_alone_without_gitmodules(workspace: Path):
     )
 
 
+def tag_the_remote_like_its_own_branch(remote: Path, workspace: Path) -> tuple[str, str]:
+    """origin's main moves on by one commit, and a tag called origin/main points past it.
+
+    Returns the commit main is at and the commit the tag is at. The tag sits on
+    a branch of the remote, so an ordinary fetch brings it along.
+    """
+    other = workspace / "other"
+    git(workspace, "clone", "-q", str(remote), "other")
+    commit(other, "reviewed.txt")
+    git(other, "push", "-q", "origin", "main")
+    reviewed = git(other, "rev-parse", "HEAD")
+    git(other, "switch", "-q", "-c", "contrib")
+    commit(other, "unreviewed.txt")
+    git(other, "tag", "origin/main")
+    git(other, "push", "-q", "origin", "contrib", "refs/tags/origin/main")
+    return reviewed, git(other, "rev-parse", "HEAD")
+
+
+def test_a_tag_named_like_the_remote_branch_does_not_stand_in_for_it(workspace: Path, remote: Path):
+    """git reads a short name as a tag first, and a fetch follows tags.
+
+    Whoever may push a tag and a branch could put a commit of their choosing on
+    everybody's local trunk: the fast-forward went to the tag, and the report
+    said "fast-forwarded 2 commits".
+    """
+    repo = workspace / "repo"
+    reviewed, unreviewed = tag_the_remote_like_its_own_branch(remote, workspace)
+
+    actions = gt.sync_repo(repo, "repo", config(), run())
+
+    assert git(repo, "rev-parse", "refs/tags/origin/main") == unreviewed  # it did arrive
+    assert git(repo, "rev-parse", "refs/remotes/origin/main") == reviewed
+    assert git(repo, "rev-parse", "refs/heads/main") == reviewed
+    assert [a.detail for a in actions if a.kind == "update"] == ["fast-forwarded 1 commit"]
+
+
+def test_a_rebase_goes_onto_the_remote_branch_and_not_onto_a_tag_of_its_name(
+    workspace: Path, remote: Path
+):
+    repo = workspace / "repo"
+    commit(repo, "mine.txt")
+    reviewed, unreviewed = tag_the_remote_like_its_own_branch(remote, workspace)
+
+    actions = gt.sync_repo(repo, "repo", config(sync={"diverged": "rebase"}), run())
+
+    assert git(repo, "rev-parse", "HEAD~1") == reviewed
+    assert unreviewed not in git(repo, "rev-list", "HEAD").split()
+    assert [a.detail for a in actions if a.kind == "rebase"] == [
+        "rebased 1 commit onto origin/main"
+    ]
+
+
+def test_the_trunk_is_created_from_the_remote_branch_and_not_from_a_tag_of_its_name(
+    workspace: Path, remote: Path
+):
+    """`git switch --create main --track origin/main` is the third place the name went.
+
+    Two remotes carry a main here, so git will not guess which one a bare
+    `git switch main` means and the trunk has to be created from the one named.
+    """
+    repo = workspace / "repo"
+    reviewed, _ = tag_the_remote_like_its_own_branch(remote, workspace)
+    git(repo, "remote", "add", "fork", str(remote))
+    git(repo, "fetch", "-q", "fork")
+    git(repo, "switch", "-q", "-c", "side")
+    git(repo, "branch", "-D", "main")
+
+    actions = gt.sync_repo(repo, "repo", config(), run())
+
+    assert [a.error for a in actions if a.error] == []
+    assert gt.current_branch(gt.Git(repo)) == "main"
+    assert git(repo, "rev-parse", "refs/heads/main") == reviewed
+    assert git(repo, "config", "branch.main.remote") == "origin"
+    assert git(repo, "config", "branch.main.merge") == "refs/heads/main"
+
+
+def test_an_upstream_git_named_itself_goes_back_to_git_as_it_came(workspace: Path, remote: Path):
+    """Only the name this tool builds gets refs/remotes/ put in front of it.
+
+    `child` tracks a local branch that happens to be called origin/topic, and
+    the remote has a topic as well. With core.warnAmbiguousRefs off git writes
+    the upstream as `origin/topic` and reads that back as the local branch.
+    Prefixed, it became the remote's topic, which `child` does not track.
+    """
+    repo = workspace / "repo"
+    git(repo, "config", "core.warnAmbiguousRefs", "false")
+    other = workspace / "other"
+    git(workspace, "clone", "-q", str(remote), "other")
+    git(other, "switch", "-q", "-c", "topic")
+    commit(other, "theirs.txt")
+    git(other, "push", "-q", "origin", "topic")
+    git(repo, "fetch", "-q", "origin")
+    theirs = git(repo, "rev-parse", "refs/remotes/origin/topic")
+
+    git(repo, "switch", "-q", "-c", "child")
+    git(repo, "switch", "-q", "-c", "scratch")
+    commit(repo, "mine.txt")
+    mine = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/heads/origin/topic", mine)
+    git(repo, "switch", "-q", "child")
+    git(repo, "branch", "-q", "--set-upstream-to=heads/origin/topic", "child")
+    assert gt._upstream_of(gt.Git(repo), "child") == "origin/topic"
+
+    actions = gt.sync_repo(repo, "repo", config(sync={"switch": "never"}), run())
+
+    assert git(repo, "rev-parse", "refs/heads/child") == mine != theirs
+    assert [a.detail for a in actions if a.kind == "update"] == ["fast-forwarded 1 commit"]
+
+
 # --------------------------------------------------------------------------- #
 # branch pruning
 # --------------------------------------------------------------------------- #
