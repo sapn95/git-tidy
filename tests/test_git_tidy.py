@@ -644,6 +644,8 @@ def test_a_default_branch_named_like_an_option_is_never_handed_to_git(
         "which git would read as an option"
     ]
     assert all(a.skipped for a in actions if a.kind == "sync")
+    # And the summary files it under what it is, not under "other".
+    assert gt._reason_of(said[0]) == "no usable default branch"
 
 
 def test_a_default_branch_named_like_an_option_is_no_trunk_at_all(workspace: Path, remote: Path):

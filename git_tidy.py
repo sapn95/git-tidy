@@ -5984,6 +5984,7 @@ REASONS: tuple[tuple[str, str], ...] = (
     ("detached", "detached HEAD"),
     ("remote branch missing", "no usable default branch"),
     ("no default branch", "no usable default branch"),
+    ("no usable default branch", "no usable default branch"),
     # Last, and after every needle a kept-reason can match: this message starts
     # with one of those reasons, which is the more useful of the two.
     (
