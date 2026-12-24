@@ -754,7 +754,8 @@ def test_prune_deletes_the_commit_it_checked_and_no_other(
     assert [(a.target, a.applied, a.skipped, a.error) for a in actions] == [
         ("feature", False, True, None)
     ]
-    assert "moved to another commit" in actions[0].detail
+    assert actions[0].detail == "kept: it moved to another commit while it was being deleted"
+    assert gt._reason_of(actions[0].detail) == "branches that moved while they were being deleted"
     # It is still the branch it was: the upstream it lost is still on record.
     assert "branch.feature.merge=refs/heads/feature" in git(repo, "config", "--list")
 
@@ -849,12 +850,8 @@ def test_prune_keeps_a_branch_checked_out_while_the_prompt_waited(
 
     assert "refs/heads/feature" in local_branches(repo)
     assert [(a.target, a.skipped, a.error) for a in actions] == [("feature", True, None)]
-    expected = (
-        "kept: it is checked out here now"
-        if where == "here"
-        else f"in use by the worktree at {linked}"
-    )
-    assert actions[0].detail == expected
+    assert actions[0].detail == f"in use by the worktree at {repo if where == 'here' else linked}"
+    assert gt._reason_of(actions[0].detail) == "branches a worktree still has checked out"
 
 
 def test_prune_never_measures_the_trunk_against_itself(workspace: Path, remote: Path):
@@ -875,8 +872,9 @@ def test_prune_never_measures_the_trunk_against_itself(workspace: Path, remote: 
 
     assert git(repo, "rev-parse", "refs/heads/main") == only_here
     assert [(a.target, a.detail, a.skipped) for a in actions] == [
-        ("main", "kept: it is the main the others are compared against", True)
+        ("main", "kept: it is main itself, and there is no origin/main to compare against", True)
     ]
+    assert gt._reason_of(actions[0].detail) == "branches with no trunk to compare against"
 
 
 def test_a_branch_is_never_deleted_without_a_commit_to_delete_it_at(workspace: Path):

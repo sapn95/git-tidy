@@ -3093,21 +3093,25 @@ def _delete_if_still_merged(
     # this commit, not about whatever the name points at by then.
     tip = _tip_of(git, branch)
     if not tip:
-        # Nothing to ask about and nothing to delete: _say_what_became_of
-        # tells a branch another worker got to first from one that is there
-        # and cannot be read.
-        unread = subprocess.CompletedProcess([], 1, "", "cannot read the commit it points at")
-        _say_what_became_of(git, action, branch, reason, unread)
+        # Nothing to ask about and nothing to delete. Either another worker
+        # sharing this ref store got to the branch first, which is the outcome
+        # that was wanted, or it is there and cannot be read.
+        if git.ok("show-ref", "--verify", "--quiet", f"refs/heads/{branch}"):
+            action.error = "the commit it points at could not be read"
+        else:
+            action.skipped = True
+            action.detail = f"already deleted ({reason})"
         actions.append(action)
         return
+    # Where a worktree has been removed for the branch, a line that keeps it
+    # says so — a checkout can be made again, a commit that exists nowhere
+    # else cannot.
+    spent = f", and the worktree at {held_by} has already been removed" if held_by else ""
     # Asked again, because the gap between the first answer and here is as
     # long as a prompt somebody can commit in: a commit made while --ask
-    # waited is inside the branch and outside the trunk. Where a worktree has
-    # been removed for the branch the line says so — a checkout can be made
-    # again, a commit that exists nowhere else cannot.
+    # waited is inside the branch and outside the trunk.
     kept_now = recheck(tip) or _in_use_now(git, branch)
     if kept_now is not None:
-        spent = f", and the worktree at {held_by} has already been removed" if held_by else ""
         actions.append(Action("branch", name, branch, f"{kept_now}{spent}", skipped=True))
         return
     result = _delete_at(git, branch, tip)
@@ -3116,7 +3120,7 @@ def _delete_if_still_merged(
         # was checked. Nothing is wrong and nothing is lost: somebody is still
         # using it, and the next run asks about it afresh.
         action.skipped = True
-        action.detail = "kept: it moved to another commit while it was being deleted"
+        action.detail = f"kept: it moved to another commit while it was being deleted{spent}"
     else:
         _say_what_became_of(git, action, branch, reason, result)
     actions.append(action)
@@ -3157,10 +3161,11 @@ def _in_use_now(git: Git, branch: str) -> str | None:
     branch checked out since it was listed would otherwise leave that checkout
     on a branch that does not exist.
     """
-    if current_branch(git) == branch:
-        return "kept: it is checked out here now"
-    elsewhere = _checked_out_elsewhere(git, branch)
-    return None if elsewhere is None else f"in use by the worktree at {elsewhere}"
+    # One wording for both, and the one _worktree_in_the_way uses, so the
+    # summary files them where it files every other branch a checkout holds.
+    here = git.path if current_branch(git) == branch else None
+    where = here or _checked_out_elsewhere(git, branch)
+    return None if where is None else f"in use by the worktree at {where}"
 
 
 def _delete_at(git: Git, branch: str, tip: str) -> subprocess.CompletedProcess[str]:
@@ -3266,7 +3271,9 @@ def _unmerged_reason(
             # and this is the local trunk: a branch is always contained in
             # itself, so the test below would pass whatever it holds. git's
             # own check against HEAD used to be all that stopped the deletion.
-            return f"kept: it is the {trunk} the others are compared against"
+            return (
+                f"kept: it is {trunk} itself, and there is no {remote}/{trunk} to compare against"
+            )
     # refs/heads/, because git resolves a bare name as a tag first: a tag called
     # `feature` made every one of these walk the tag instead of the branch, and
     # doctor then reported nothing at all about the branch's unpushed commits.
@@ -5999,6 +6006,7 @@ REASONS: tuple[tuple[str, str], ...] = (
     ("would be replaced", "a local file the incoming commits would overwrite"),
     ("kept: contains", "directories holding something that must not go"),
     ("on no branch", "commits on a detached HEAD and no branch"),
+    ("moved to another commit", "branches that moved while they were being deleted"),
     ("cannot check merged", "branches with no trunk to compare against"),
     ("to compare against", "branches with no trunk to compare against"),
     ("not a quarantine", "directories under the quarantine that are not ours"),
