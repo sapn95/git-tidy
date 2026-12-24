@@ -702,12 +702,37 @@ def test_the_trunk_is_created_from_the_remote_branch_and_not_from_a_tag_of_its_n
     assert git(repo, "config", "branch.main.merge") == "refs/heads/main"
 
 
-def test_a_branch_that_tracks_a_local_one_is_still_named_as_it_was(workspace: Path):
-    """Only a remote-tracking branch has a refs/remotes/ name to be exact about."""
+def test_an_upstream_git_named_itself_goes_back_to_git_as_it_came(workspace: Path, remote: Path):
+    """Only the name this tool builds gets refs/remotes/ put in front of it.
+
+    `child` tracks a local branch that happens to be called origin/topic, and
+    the remote has a topic as well. With core.warnAmbiguousRefs off git writes
+    the upstream as `origin/topic` and reads that back as the local branch.
+    Prefixed, it became the remote's topic, which `child` does not track.
+    """
     repo = workspace / "repo"
-    git(repo, "switch", "-q", "--track", "-c", "child", "main")
-    assert gt._exactly(gt.Git(repo), "main") == "main"
-    assert gt._exactly(gt.Git(repo), "origin/main") == "refs/remotes/origin/main"
+    git(repo, "config", "core.warnAmbiguousRefs", "false")
+    other = workspace / "other"
+    git(workspace, "clone", "-q", str(remote), "other")
+    git(other, "switch", "-q", "-c", "topic")
+    commit(other, "theirs.txt")
+    git(other, "push", "-q", "origin", "topic")
+    git(repo, "fetch", "-q", "origin")
+    theirs = git(repo, "rev-parse", "refs/remotes/origin/topic")
+
+    git(repo, "switch", "-q", "-c", "child")
+    git(repo, "switch", "-q", "-c", "scratch")
+    commit(repo, "mine.txt")
+    mine = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/heads/origin/topic", mine)
+    git(repo, "switch", "-q", "child")
+    git(repo, "branch", "-q", "--set-upstream-to=heads/origin/topic", "child")
+    assert gt._upstream_of(gt.Git(repo), "child") == "origin/topic"
+
+    actions = gt.sync_repo(repo, "repo", config(sync={"switch": "never"}), run())
+
+    assert git(repo, "rev-parse", "refs/heads/child") == mine != theirs
+    assert [a.detail for a in actions if a.kind == "update"] == ["fast-forwarded 1 commit"]
 
 
 # --------------------------------------------------------------------------- #
