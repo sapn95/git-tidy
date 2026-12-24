@@ -2124,7 +2124,9 @@ def _switch(
         # It only exists on the remote so far, so it has to be created. Retrying
         # when a local branch already exists would replace the real error with
         # the useless "a branch named 'main' already exists".
-        result = git.run("switch", "--create", branch, "--track", target, check=False)
+        result = git.run(
+            "switch", "--create", branch, "--track", _exactly(git, target), check=False
+        )
     if result.returncode != 0:
         undone = f" ({_unstash(git)})" if stashed else ""
         action.error = f"{last_line(result)}{undone}"
@@ -2212,7 +2214,9 @@ def _cannot_switch(
     # creates it from there, and `cat-file -e main:...` would fail with "invalid
     # object name" and wave the overwrite through.
     local = git.ok("show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
-    clobbered = _would_clobber_ignored(git, branch if local else target, ignored_keep)
+    clobbered = _would_clobber_ignored(
+        git, branch if local else _exactly(git, target), ignored_keep
+    )
     if clobbered is not None:
         return _Outcome(
             [
@@ -2325,7 +2329,9 @@ def _fast_forward(
     if not upstream:
         return [Action("update", name, head, "no upstream", skipped=True)]
 
-    counts = git.out("rev-list", "--left-right", "--count", f"{upstream}...HEAD", check=False)
+    # `upstream` is for the report, `exact` is for git: see _exactly.
+    exact = _exactly(git, upstream)
+    counts = git.out("rev-list", "--left-right", "--count", f"{exact}...HEAD", check=False)
     behind, _, ahead = counts.partition("\t")
     if not counts:
         uncountable = _why_uncountable(git, upstream)
@@ -2333,7 +2339,7 @@ def _fast_forward(
             return [Action("update", name, head, uncountable, skipped=True)]
         # A clone of a repository that was empty at the time: nothing local to
         # lose, so every commit upstream is one this checkout is behind by.
-        behind, ahead = git.out("rev-list", "--count", upstream, check=False) or "0", "0"
+        behind, ahead = git.out("rev-list", "--count", exact, check=False) or "0", "0"
     if behind == "0":
         # Measured against the remote-tracking ref as it already stood, unless
         # this run refreshed it. A dry run does not fetch, and in --ask the
@@ -2355,7 +2361,7 @@ def _fast_forward(
     kind = "stash+update" if dirty else "update"
     # git merge overwrites an ignored file the incoming commits track, exactly as
     # a checkout does, and just as silently.
-    clobbered = _would_clobber_ignored(git, upstream, ignored_keep)
+    clobbered = _would_clobber_ignored(git, exact, ignored_keep)
     if clobbered is not None:
         return [
             Action(
@@ -2366,7 +2372,7 @@ def _fast_forward(
                 skipped=True,
             )
         ]
-    return _carry_out_fast_forward(git, name, head, upstream, behind, verb, kind, dirty, decider)
+    return _carry_out_fast_forward(git, name, head, exact, behind, verb, kind, dirty, decider)
 
 
 def _carry_out_fast_forward(
@@ -2578,6 +2584,27 @@ def _checked_out_elsewhere(git: Git, branch: str) -> str | None:
     return None
 
 
+def _exactly(git: Git, upstream: str) -> str:
+    """What git is handed for an upstream that the report shows as `origin/main`.
+
+    git resolves a short name as a tag before it tries a remote-tracking
+    branch, and a fetch brings along every tag that points into the history it
+    fetched. So a tag called `origin/main` on the remote took the place of the
+    branch in every command that was given the short name: the fast-forward
+    moved the local trunk to the tag's commit and reported "fast-forwarded 2
+    commits", and git's "refname is ambiguous" went to a stderr nobody reads.
+    Anyone who may push a tag and a branch could put a commit of their choosing
+    on other people's local trunk that way.
+
+    The full name where there is a remote-tracking branch of that name, and
+    the name as it was given otherwise: a branch that tracks a local one has
+    no refs/remotes/ entry, and what _upstream_of returns for the others is
+    already the shortest name git itself does not find ambiguous.
+    """
+    ref = f"refs/remotes/{upstream}"
+    return ref if git.ok("show-ref", "--verify", "--quiet", ref) else upstream
+
+
 def _upstream_of(git: Git, branch: str) -> str:
     """The upstream a branch tracks, or "" when it has none.
 
@@ -2615,7 +2642,8 @@ def _diverged(
     # checks the upstream out as surely as they do, so an uncommitted .env that
     # the incoming commits happen to track is replaced — never committed, never
     # stashed, never quarantined. It went missing here alone.
-    clobbered = _would_clobber_ignored(git, upstream, ignored_keep)
+    exact = _exactly(git, upstream)
+    clobbered = _would_clobber_ignored(git, exact, ignored_keep)
     if clobbered is not None:
         return [
             Action(
@@ -2649,7 +2677,7 @@ def _diverged(
     # order neither side agrees on. On an abort ours was already gone, and the
     # report said "your changes are in the stash: No stash entries found" —
     # which cannot both be true, and is a frightening thing to read.
-    result = git.run("rebase", upstream, check=False)
+    result = git.run("rebase", exact, check=False)
     if result.returncode != 0:
         # Leave nothing half-applied: a conflicted rebase in 200 repositories is
         # far worse than a report saying it did not happen.
