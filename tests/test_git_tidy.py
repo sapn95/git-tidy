@@ -667,6 +667,228 @@ def test_prune_deletes_unmerged_when_told_to(workspace: Path, remote: Path):
     assert any(a.applied for a in actions)
 
 
+def make_merged_gone_branch(repo: Path, remote: Path, name: str) -> str:
+    """A branch with a commit of its own, merged upstream and then deleted there.
+
+    Returns that commit. The checkout is left on `wip`, which does not contain
+    it, and the local main is left behind origin/main: where a repository with
+    work in progress sits. make_gone_branch puts no commit on its branch, so
+    "merged" there only ever meant "is where HEAD is".
+    """
+    git(repo, "branch", "wip")
+    git(repo, "switch", "-q", "-c", name)
+    commit(repo, f"{name}.txt")
+    git(repo, "push", "-q", "-u", "origin", name)
+    tip = git(repo, "rev-parse", "HEAD")
+    git(repo, "switch", "-q", "wip")
+    git(remote, "update-ref", "refs/heads/main", tip)
+    git(remote, "branch", "-D", name)
+    git(repo, "fetch", "-q", "--prune", "origin")
+    return tip
+
+
+def local_branches(repo: Path) -> list[str]:
+    return git(repo, "for-each-ref", "--format=%(refname)", "refs/heads").split()
+
+
+def test_prune_deletes_a_merged_branch_that_head_does_not_contain(workspace: Path, remote: Path):
+    """Merged means "in the trunk", for the deletion as for the plan.
+
+    With the upstream gone `git branch --delete` asks whether HEAD contains the
+    branch. A checkout that stays on a work branch never does, so the dry run
+    said "would delete", the apply said "not fully merged", and so did the next.
+    """
+    repo = workspace / "repo"
+    tip = make_merged_gone_branch(repo, remote, "feature")
+    assert git(repo, "merge-base", "--is-ancestor", tip, "refs/remotes/origin/main") == ""
+    assert tip not in git(repo, "rev-list", "HEAD").split()
+
+    planned = gt.prune_branches(repo, "repo", config(), run(gt.DRY))
+    assert [(a.target, a.detail) for a in planned] == [("feature", "would delete (upstream gone)")]
+
+    actions = gt.prune_branches(repo, "repo", config(), run())
+    assert [(a.target, a.detail, a.applied, a.error) for a in actions] == [
+        ("feature", "deleted (upstream gone)", True, None)
+    ]
+    assert "refs/heads/feature" not in local_branches(repo)
+    # And nothing is left that a later branch of that name would inherit.
+    assert "branch.feature." not in git(repo, "config", "--list")
+    assert gt.prune_branches(repo, "repo", config(), run()) == []
+
+
+def test_prune_deletes_a_merged_branch_from_a_linked_worktree(workspace: Path, remote: Path):
+    """A linked worktree is an entry of the workspace, and its HEAD is its own branch."""
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+    linked = workspace / "a-worktree"
+    git(repo, "worktree", "add", "-q", "-b", "side", str(linked), "wip")
+
+    actions = gt.prune_branches(linked, "a-worktree", config(), run())
+    assert [(a.target, a.applied, a.error) for a in actions] == [("feature", True, None)]
+    assert "refs/heads/feature" not in local_branches(repo)
+
+
+def test_prune_deletes_the_commit_it_checked_and_no_other(
+    workspace: Path, remote: Path, monkeypatch
+):
+    """The branch has to hold the commit that was found in the trunk, or it stays.
+
+    Moved here by hand at the one moment that matters: after the last question
+    has been answered, before git deletes.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+    commit(repo, "late.txt")  # on wip, and in no trunk
+    late = git(repo, "rev-parse", "HEAD")
+    real = gt.Git.run
+
+    def moving(self, *args, check=True):
+        if args[0] == "update-ref":
+            git(repo, "update-ref", "refs/heads/feature", late)
+        return real(self, *args, check=check)
+
+    monkeypatch.setattr(gt.Git, "run", moving)
+    actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert git(repo, "rev-parse", "refs/heads/feature") == late
+    assert [(a.target, a.applied, a.skipped, a.error) for a in actions] == [
+        ("feature", False, True, None)
+    ]
+    assert "moved to another commit" in actions[0].detail
+    # It is still the branch it was: the upstream it lost is still on record.
+    assert "branch.feature.merge=refs/heads/feature" in git(repo, "config", "--list")
+
+
+def test_prune_asks_about_the_commit_it_is_going_to_delete(
+    workspace: Path, remote: Path, monkeypatch
+):
+    """The question and the deletion are about one commit, whatever the name does.
+
+    The branch grows while the prompt waits, and then points at its old, merged
+    commit for exactly as long as the containment question takes. Asked about
+    the name, the answer is "merged", and the commit that goes is the new one.
+    """
+    repo = workspace / "repo"
+    merged = make_merged_gone_branch(repo, remote, "feature")
+    commit(repo, "late.txt")  # on wip, and in no trunk
+    late = git(repo, "rev-parse", "HEAD")
+    real = gt.Git.run
+    grown: list[bool] = []
+
+    def answer(_prompt: str) -> str:
+        git(repo, "update-ref", "refs/heads/feature", late)
+        grown.append(True)
+        return "y"
+
+    def flickering(self, *args, check=True):
+        if not grown or args[0] != "merge-base":
+            return real(self, *args, check=check)
+        git(repo, "update-ref", "refs/heads/feature", merged)
+        try:
+            return real(self, *args, check=check)
+        finally:
+            git(repo, "update-ref", "refs/heads/feature", late)
+
+    monkeypatch.setattr(gt.Git, "run", flickering)
+    decider = gt.Decider(gt.ASK, stream=io.StringIO(), prompt_input=answer)
+    actions = gt.prune_branches(repo, "repo", config(), decider)
+
+    assert git(repo, "rev-parse", "refs/heads/feature") == late
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", "kept: 1 commit not in origin/main", True)
+    ]
+
+
+def test_prune_keeps_a_commit_made_on_the_branch_while_the_prompt_waited(
+    workspace: Path, remote: Path
+):
+    """The same question as before the prompt, asked again after it.
+
+    No worktree is involved here. The checkout itself was on the branch for a
+    moment, which is all a commit takes.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+
+    def answer(_prompt: str) -> str:
+        git(repo, "switch", "-q", "feature")
+        commit(repo, "late.txt")
+        git(repo, "switch", "-q", "wip")
+        return "y"
+
+    decider = gt.Decider(gt.ASK, stream=io.StringIO(), prompt_input=answer)
+    actions = gt.prune_branches(repo, "repo", config(), decider)
+
+    assert git(repo, "log", "-1", "--format=%s", "refs/heads/feature") == "add late.txt"
+    assert [(a.target, a.skipped, a.error) for a in actions] == [("feature", True, None)]
+    assert actions[0].detail == "kept: 1 commit not in origin/main"
+
+
+@pytest.mark.parametrize("where", ["here", "in a worktree"])
+def test_prune_keeps_a_branch_checked_out_while_the_prompt_waited(
+    workspace: Path, remote: Path, where: str
+):
+    """What `git branch --delete` asked for itself, and update-ref does not.
+
+    Deleted under a checkout, the branch leaves it on a name that no longer
+    exists: "No commits yet", with every file staged as new.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+    linked = workspace / "wt-feature"
+
+    def answer(_prompt: str) -> str:
+        if where == "here":
+            git(repo, "switch", "-q", "feature")
+        else:
+            git(repo, "worktree", "add", "-q", str(linked), "feature")
+        return "y"
+
+    decider = gt.Decider(gt.ASK, stream=io.StringIO(), prompt_input=answer)
+    actions = gt.prune_branches(repo, "repo", config(), decider)
+
+    assert "refs/heads/feature" in local_branches(repo)
+    assert [(a.target, a.skipped, a.error) for a in actions] == [("feature", True, None)]
+    expected = (
+        "kept: it is checked out here now"
+        if where == "here"
+        else f"in use by the worktree at {linked}"
+    )
+    assert actions[0].detail == expected
+
+
+def test_prune_never_measures_the_trunk_against_itself(workspace: Path, remote: Path):
+    """A branch is always contained in itself, which proves nothing about it.
+
+    With no origin/main to compare against, the local main stands in for it.
+    For the local main that is a comparison with itself, and it used to be
+    git's check against HEAD, of all things, that kept its commits.
+    """
+    repo = workspace / "repo"
+    commit(repo, "local.txt")
+    only_here = git(repo, "rev-parse", "HEAD")
+    git(repo, "switch", "-q", "--detach", "HEAD~1")
+    git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    cfg = config(branches={"keep": []})
+
+    actions = gt.prune_branches(repo, "repo", cfg, run())
+
+    assert git(repo, "rev-parse", "refs/heads/main") == only_here
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("main", "kept: it is the main the others are compared against", True)
+    ]
+
+
+def test_a_branch_is_never_deleted_without_a_commit_to_delete_it_at(workspace: Path):
+    """update-ref reads an empty old value as "whatever is there"."""
+    repo = workspace / "repo"
+    git(repo, "branch", "scratch")
+    for no_commit in ("", "0" * 40, "refs/heads/scratch"):
+        with pytest.raises(gt.Failure, match="no commit to delete scratch at"):
+            gt._delete_at(gt.Git(repo), "scratch", no_commit)
+    assert "refs/heads/scratch" in local_branches(repo)
+
+
 def test_prune_honours_keep(workspace: Path, remote: Path):
     repo = workspace / "repo"
     make_gone_branch(repo, remote, "release/1.0")
@@ -1018,8 +1240,8 @@ def test_a_branch_that_vanishes_just_before_the_delete_is_not_an_error(
     make_gone_branch(repo, remote, "feature")
     original = gt._unmerged_reason
 
-    def merged_then_vanish(g, branch, trunk, remote_name):
-        verdict = original(g, branch, trunk, remote_name)
+    def merged_then_vanish(g, branch, trunk, remote_name, *commit):
+        verdict = original(g, branch, trunk, remote_name, *commit)
         git(repo, "branch", "-D", branch.name)
         return verdict
 
@@ -2069,8 +2291,8 @@ def test_unmerged_branches_are_not_deleted_on_stale_information(workspace: Path,
     assert any(a.applied for a in actions)
 
 
-def test_a_merged_check_uses_git_own_verification(workspace: Path, remote: Path):
-    """--delete without --force makes git re-check containment as it deletes."""
+def test_a_merged_check_is_repeated_as_it_deletes(workspace: Path, remote: Path):
+    """Containment is asked again at the deletion, about the commit that is deleted."""
     repo = workspace / "repo"
     make_gone_branch(repo, remote, "feature")
     actions = gt.prune_branches(repo, "repo", config(), run(), fetched=True)

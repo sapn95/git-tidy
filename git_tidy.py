@@ -3047,7 +3047,7 @@ def _delete_the_branch(
     rules: dict[str, Any],
     decider: Decider,
     actions: list[Action],
-    recheck: Callable[[], str | None],
+    recheck: Callable[[str], str | None],
 ) -> None:
     """Delete one branch that has already passed every test that keeps it."""
     # One action for one outcome, named on the branch, including the
@@ -3066,39 +3066,70 @@ def _delete_the_branch(
     if not decider.allow(action):
         actions.append(action)
         return
-    if held_by:
-        if not _remove_worktree(git, name, branch, held_by, actions):
-            return
-        # Asked again, because the gap between the first answer and here is now
-        # as long as a prompt somebody can commit in: a commit made in the
-        # worktree while --ask waited is inside the branch and outside the
-        # trunk, and the --force below would take it. The worktree is gone by
-        # then, so the line says so — a checkout can be made again, a commit
-        # that exists nowhere else cannot.
-        kept_now = recheck()
-        if kept_now is not None:
-            actions.append(
-                Action(
-                    "branch",
-                    name,
-                    branch,
-                    f"{kept_now}, and the worktree at {held_by} has already been removed",
-                    skipped=True,
-                )
-            )
-            return
-    # --delete without --force makes git re-check containment at the moment
-    # of deletion, which closes the gap between the check above and here.
-    # --force is only used where containment was deliberately waived, or
-    # where this run has already proved more than git is about to check: a
-    # branch whose upstream is gone makes `git branch --delete` fall back to
-    # containment in HEAD, so a HEAD behind the trunk refused a branch
-    # _why_keep had just found contained in origin/main — after its worktree
-    # had been removed for it.
-    args = ["branch", "--delete", branch]
-    if not rules["require_merged"] or held_by:
-        args.insert(2, "--force")
-    result = git.run(*args, check=False)
+    if held_by and not _remove_worktree(git, name, branch, held_by, actions):
+        return
+    if rules["require_merged"]:
+        _delete_if_still_merged(git, name, branch, reason, held_by, action, actions, recheck)
+        return
+    # Containment was deliberately waived, so there is nothing to prove and
+    # git's own deletion is the whole of it.
+    result = git.run("branch", "--delete", "--force", branch, check=False)
+    _say_what_became_of(git, action, branch, reason, result)
+    actions.append(action)
+
+
+def _delete_if_still_merged(
+    git: Git,
+    name: str,
+    branch: str,
+    reason: str,
+    held_by: str | None,
+    action: Action,
+    actions: list[Action],
+    recheck: Callable[[str], str | None],
+) -> None:
+    """Ask once more whether the branch is in the trunk, and delete what was asked about."""
+    # Read once. From here on the question and the deletion are both about
+    # this commit, not about whatever the name points at by then.
+    tip = _tip_of(git, branch)
+    if not tip:
+        # Nothing to ask about and nothing to delete: _say_what_became_of
+        # tells a branch another worker got to first from one that is there
+        # and cannot be read.
+        unread = subprocess.CompletedProcess([], 1, "", "cannot read the commit it points at")
+        _say_what_became_of(git, action, branch, reason, unread)
+        actions.append(action)
+        return
+    # Asked again, because the gap between the first answer and here is as
+    # long as a prompt somebody can commit in: a commit made while --ask
+    # waited is inside the branch and outside the trunk. Where a worktree has
+    # been removed for the branch the line says so — a checkout can be made
+    # again, a commit that exists nowhere else cannot.
+    kept_now = recheck(tip) or _in_use_now(git, branch)
+    if kept_now is not None:
+        spent = f", and the worktree at {held_by} has already been removed" if held_by else ""
+        actions.append(Action("branch", name, branch, f"{kept_now}{spent}", skipped=True))
+        return
+    result = _delete_at(git, branch, tip)
+    if result.returncode != 0 and _tip_of(git, branch) not in ("", tip):
+        # git declined because the branch no longer points at the commit that
+        # was checked. Nothing is wrong and nothing is lost: somebody is still
+        # using it, and the next run asks about it afresh.
+        action.skipped = True
+        action.detail = "kept: it moved to another commit while it was being deleted"
+    else:
+        _say_what_became_of(git, action, branch, reason, result)
+    actions.append(action)
+
+
+def _say_what_became_of(
+    git: Git,
+    action: Action,
+    branch: str,
+    reason: str,
+    result: subprocess.CompletedProcess[str],
+) -> None:
+    """Write the outcome of a deletion onto its action."""
     if result.returncode == 0:
         action.applied = True
         action.detail = f"deleted ({reason})"
@@ -3111,7 +3142,60 @@ def _delete_the_branch(
         action.detail = f"already deleted ({reason})"
     else:
         action.error = last_line(result)
-    actions.append(action)
+
+
+def _tip_of(git: Git, branch: str) -> str:
+    """The commit id a branch points at this moment, or "" when it is not there."""
+    return git.out("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
+
+
+def _in_use_now(git: Git, branch: str) -> str | None:
+    """Why a branch cannot go because a checkout sits on it, or None.
+
+    `git branch --delete` asks this itself. _delete_at does not go through it,
+    so the question is put here, at the last moment before the deletion: a
+    branch checked out since it was listed would otherwise leave that checkout
+    on a branch that does not exist.
+    """
+    if current_branch(git) == branch:
+        return "kept: it is checked out here now"
+    elsewhere = _checked_out_elsewhere(git, branch)
+    return None if elsewhere is None else f"in use by the worktree at {elsewhere}"
+
+
+def _delete_at(git: Git, branch: str, tip: str) -> subprocess.CompletedProcess[str]:
+    """Delete a branch if, and only if, it still points at `tip`.
+
+    Not `git branch --delete`, which was here before and asks a different
+    question. Once the upstream of a branch is gone, and for a branch that
+    never had one, git checks containment in HEAD and not in the trunk. So a
+    branch _why_keep had found contained in origin/main was refused as "not
+    fully merged" wherever HEAD did not happen to contain it too: a checkout
+    left on a work branch, a linked worktree, a local trunk behind its remote.
+    The dry run had promised the deletion, the apply failed on it, and the next
+    run did the same.
+
+    Nor `git branch --delete --force` after asking again, which leaves a moment
+    between the answer and the deletion in which the name can come to mean
+    another commit. update-ref takes the commit that was checked as the value
+    the ref must still hold and declines otherwise, so what is deleted is
+    exactly what was found in the trunk.
+    """
+    if not re.fullmatch(r"[0-9a-f]{40,64}", tip) or not tip.strip("0"):
+        # update-ref reads an empty old value, and one of all zeros, as "do not
+        # care", and would delete whatever the branch holds.
+        raise Failure(f"no commit to delete {branch} at")
+    # --no-deref: a branch that is a symbolic ref to another one is itself what
+    # goes, as with `git branch --delete`, and never the branch it points at.
+    result = git.run("update-ref", "--no-deref", "-d", f"refs/heads/{branch}", tip, check=False)
+    if result.returncode == 0:
+        # The other half of what `git branch --delete` does. Left behind, the
+        # section would hand its upstream — a branch the remote has deleted —
+        # to the next branch somebody creates under this name, which would
+        # then be marked [gone] from its first commit. There is no section for
+        # a branch that never tracked anything, and git says so; that is fine.
+        git.run("config", "--remove-section", f"branch.{branch}", check=False)
+    return result
 
 
 # The branch was there when it was listed and is not there now: another worker
@@ -3128,10 +3212,16 @@ def _why_keep(
     reason: str,
     rules: dict[str, Any],
     fetched: bool,
+    tip: str = "",
 ) -> str | None:
-    """The message to report instead of deleting, or None to go ahead."""
+    """The message to report instead of deleting, or None to go ahead.
+
+    `tip` is the commit to ask about, for a caller that is about to delete
+    exactly that commit. Without it the question is about the branch as it
+    stands.
+    """
     if rules["require_merged"]:
-        return _keep_reason(git, branch, trunk, remote, reason)
+        return _keep_reason(git, branch, trunk, remote, reason, tip)
     if not fetched:
         # Without the containment check, the only thing between this branch and
         # deletion is the [gone] mark — a cached observation. If it predates this
@@ -3145,16 +3235,18 @@ def _why_keep(
 
 
 def _keep_reason(
-    git: Git, branch: BranchInfo, trunk: str | None, remote: str, reason: str
+    git: Git, branch: BranchInfo, trunk: str | None, remote: str, reason: str, tip: str = ""
 ) -> str | None:
     """The message to report, or None when the branch may go."""
-    kept = _unmerged_reason(git, branch, trunk, remote)
+    kept = _unmerged_reason(git, branch, trunk, remote, tip)
     if kept is VANISHED:
         return f"already deleted ({reason})"
     return None if kept is None else str(kept)
 
 
-def _unmerged_reason(git: Git, branch: BranchInfo, trunk: str | None, remote: str) -> Any:
+def _unmerged_reason(
+    git: Git, branch: BranchInfo, trunk: str | None, remote: str, tip: str = ""
+) -> Any:
     """Why this branch must be kept, None when it is safe to delete.
 
     Returns VANISHED when the branch has disappeared underneath us, which a
@@ -3169,11 +3261,18 @@ def _unmerged_reason(git: Git, branch: BranchInfo, trunk: str | None, remote: st
         shown, trunk_ref = trunk, f"refs/heads/{trunk}"
         if not git.ok("show-ref", "--verify", "--quiet", trunk_ref):
             return f"kept: no {trunk} to compare against"
+        if branch.name == trunk:
+            # The local trunk stands in for a remote one that is not there,
+            # and this is the local trunk: a branch is always contained in
+            # itself, so the test below would pass whatever it holds. git's
+            # own check against HEAD used to be all that stopped the deletion.
+            return f"kept: it is the {trunk} the others are compared against"
     # refs/heads/, because git resolves a bare name as a tag first: a tag called
     # `feature` made every one of these walk the tag instead of the branch, and
     # doctor then reported nothing at all about the branch's unpushed commits.
     # current_branch and list_branches already knew this; the walks did not.
-    head = f"refs/heads/{branch.name}"
+    # A commit id, where the caller pinned one, is as unambiguous as a name gets.
+    head = tip or f"refs/heads/{branch.name}"
     if git.ok("merge-base", "--is-ancestor", head, trunk_ref):
         return None
     unpushed = git.out("rev-list", "--count", f"{trunk_ref}..{head}", check=False)
