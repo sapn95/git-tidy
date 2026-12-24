@@ -94,7 +94,7 @@ A branch that fails the second test is *reported*, with the number of commits
 that would be lost:
 
 ```text
-  - platform: feature/SIG-4912-subnet-az — kept: 3 commits not in origin/main
+  - webshop: feature/add-subnet — kept: 3 commits not in origin/main
 ```
 
 `branches.keep` protects names outright; `main`, `master`, `trunk`, `develop` and
