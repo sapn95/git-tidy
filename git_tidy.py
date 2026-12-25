@@ -3170,11 +3170,6 @@ def _in_use_now(git: Git, branch: str) -> str | None:
     on a branch that does not exist. A rebase or a bisect of the branch counts
     as a checkout of it, as it does for git.
     """
-    if not _worktrees(git):
-        # There is always one, the main working tree. An empty list is git
-        # failing to answer, and "nobody holds it" is not what that means:
-        # git's own deletion would have failed with it.
-        return "kept: git could not list the worktrees, so one of them may hold it"
     # One wording for both, and the one _worktree_in_the_way uses, so the
     # summary files them where it files every other branch a checkout holds.
     here = git.path if current_branch(git) == branch else None
@@ -3199,31 +3194,68 @@ def _worktree_busy_with(git: Git, branch: str) -> str | None:
     --update-refs is going to move, and the branch a bisect was started on.
     """
     ref = f"refs/heads/{branch}"
-    for where, _ in _worktrees(git):
-        there = Git(Path(where), timeout=git.timeout)
-        git_dir = there.out("rev-parse", "--absolute-git-dir", check=False)
-        if not git_dir:
-            # Its directory is gone, and whatever was running there with it.
-            continue
-        state = Path(git_dir)
-        rebasing = (
-            _lines_of(state / "rebase-merge" / "head-name")
-            + _lines_of(state / "rebase-apply" / "head-name")
-            + _lines_of(state / "rebase-merge" / "update-refs")
-        )
-        if ref in rebasing:
-            return f"in use by the worktree at {where}, which is in the middle of a rebase"
-        # A bisect writes the name as it was given: `feature`, not the ref.
-        if {branch, ref} & set(_lines_of(state / "BISECT_START")):
-            return f"in use by the worktree at {where}, which is in the middle of a bisect"
+    try:
+        states = _worktree_states(git)
+        if not states:
+            # There is always one, the main working tree. An empty list is git
+            # failing to answer, and "nobody holds it" is not what that means:
+            # git's own deletion would have failed with it.
+            return "kept: git could not list the worktrees, so one of them may hold it"
+        for where, state in states:
+            rebasing = (
+                _lines_of(state / "rebase-merge" / "head-name")
+                + _lines_of(state / "rebase-apply" / "head-name")
+                + _lines_of(state / "rebase-merge" / "update-refs")
+            )
+            if ref in rebasing:
+                return f"in use by the worktree at {where}, which is in the middle of a rebase"
+            # A bisect writes the name as it was given: `feature`, not the ref.
+            if {branch, ref} & set(_lines_of(state / "BISECT_START")):
+                return f"in use by the worktree at {where}, which is in the middle of a bisect"
+    except OSError as exc:
+        # It is there and cannot be read, which is no answer either.
+        return f"kept: {exc.filename} cannot be read, so a worktree may hold it"
     return None
 
 
+def _worktree_states(git: Git) -> list[tuple[str, Path]]:
+    """Every worktree of this ref store, as (its path, where git keeps its state).
+
+    Empty when git could not say. The state of a linked worktree is in the
+    record its repository has of it, .git/worktrees/<id>, and is read there, as
+    git does. Asked in the worktree itself, the question has no answer from one
+    on a disk that is not mounted, or from one git will not open because
+    somebody else owns it, and either can be in the middle of a rebase.
+    """
+    entries = _worktrees(git)
+    common = git.path / git.out("rev-parse", "--git-common-dir", check=False)
+    if not entries or not (common / "HEAD").exists():
+        # No answer, or one that is no git directory. Looked at before it is
+        # believed, because nothing is ever going on in a place that is not
+        # there, and an empty answer would name this checkout.
+        return []
+    states = [(entries[0][0], common)]
+    try:
+        records = sorted((common / "worktrees").iterdir())
+    except FileNotFoundError:
+        records = []  # not there before the first `git worktree add`
+    for record in records:
+        # "<the worktree>/.git", relative to the record where git was told to
+        # write it so (worktree.useRelativePaths).
+        pointer = "".join(_lines_of(record / "gitdir"))
+        where = Path(os.path.normpath(record / pointer)).parent if pointer else record
+        states.append((str(where), record))
+    return states
+
+
 def _lines_of(path: Path) -> list[str]:
-    """The lines of one of git's small state files, or none when it is not there."""
+    """The lines of one of git's small state files, or none when it is not there.
+
+    Raises when it is there and cannot be read, which is not the same.
+    """
     try:
         return path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return []
 
 
@@ -6064,7 +6096,7 @@ REASONS: tuple[tuple[str, str], ...] = (
     ("checked out in the worktree", "detached HEADs whose trunk another worktree holds"),
     ("in use by the main working tree", "branches the main working tree has checked out"),
     ("in use by the worktree", "branches a worktree still has checked out"),
-    ("could not list the worktrees", "branches a worktree still has checked out"),
+    ("may hold it", "branches a worktree still has checked out"),
     ("uncommitted work in", "submodules with uncommitted work"),
     ("would be replaced", "a local file the incoming commits would overwrite"),
     ("kept: contains", "directories holding something that must not go"),

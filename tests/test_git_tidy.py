@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -880,6 +881,14 @@ def stop_in_a_rebase(checkout: Path) -> None:
     assert gt.current_branch(gt.Git(checkout)) == ""  # detached, as far as anybody can see
 
 
+def stop_in_a_bisect(checkout: Path) -> None:
+    """Start a bisect between `wip` and the branch, and leave it at its first question."""
+    git(checkout, "bisect", "start")
+    git(checkout, "bisect", "bad")
+    git(checkout, "bisect", "good", "wip")
+    assert gt.current_branch(gt.Git(checkout)) == ""
+
+
 @pytest.mark.parametrize("mode", [gt.DRY, gt.AUTO])
 def test_prune_keeps_a_branch_that_is_being_rebased(workspace: Path, remote: Path, mode: str):
     """git refuses to delete it, and so must a deletion that does not go through git's.
@@ -902,13 +911,23 @@ def test_prune_keeps_a_branch_that_is_being_rebased(workspace: Path, remote: Pat
     assert gt.current_branch(gt.Git(repo)) == "feature"
 
 
-def test_prune_keeps_a_branch_a_linked_worktree_is_rebasing(workspace: Path, remote: Path):
-    """The same from next door: prune runs in the main checkout, the rebase in a worktree."""
+@pytest.mark.parametrize("relative", [False, True])
+def test_prune_keeps_a_branch_a_linked_worktree_is_rebasing(
+    workspace: Path, remote: Path, relative: bool
+):
+    """The same from next door: prune runs in the main checkout, the rebase in a worktree.
+
+    Which worktree that is, git has on record as a path, and with
+    worktree.useRelativePaths as one that starts at the record.
+    """
     repo = workspace / "repo"
     make_merged_gone_branch_under_work(repo, remote, "feature")
     git(repo, "switch", "-q", "wip")
     linked = workspace / "wt-feature"
     git(repo, "worktree", "add", "-q", str(linked), "feature")
+    if relative:
+        pointer = repo / ".git" / "worktrees" / "wt-feature" / "gitdir"
+        pointer.write_text(f"{os.path.relpath(linked / '.git', pointer.parent)}\n", "utf-8")
     stop_in_a_rebase(linked)
     assert gt._checked_out_elsewhere(gt.Git(repo), "feature") is None
 
@@ -930,10 +949,7 @@ def test_prune_keeps_a_branch_that_is_being_bisected(workspace: Path, remote: Pa
     """
     repo = workspace / "repo"
     make_merged_gone_branch_under_work(repo, remote, "feature")
-    git(repo, "bisect", "start")
-    git(repo, "bisect", "bad")
-    git(repo, "bisect", "good", "wip")
-    assert gt.current_branch(gt.Git(repo)) == ""
+    stop_in_a_bisect(repo)
     cfg = config(branches={"require_merged": not forced})
 
     actions = gt.prune_branches(repo, "repo", cfg, run(), fetched=True)
@@ -945,21 +961,217 @@ def test_prune_keeps_a_branch_that_is_being_bisected(workspace: Path, remote: Pa
     assert gt.current_branch(gt.Git(repo)) == "feature"
 
 
+@contextlib.contextmanager
+def out_of_reach(linked: Path, repo: Path, why: str) -> Iterator[None]:
+    """Make git unable to open the worktree at `linked`, and only that one, for a while."""
+    away = linked.with_name(f"{linked.name}-unplugged")
+    trusted = linked.with_name("gitconfig")
+    with pytest.MonkeyPatch.context() as patch:
+        if why == "not mounted":
+            linked.rename(away)
+        else:
+            # git's own switch for its tests, because only root could give the
+            # files to somebody else. Everything is, except what is trusted.
+            trusted.write_text(f"[safe]\n\tdirectory = {repo}\n", encoding="utf-8")
+            patch.setenv("GIT_CONFIG_GLOBAL", str(trusted))
+            patch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        assert not gt.Git(linked).ok("rev-parse", "--absolute-git-dir")
+        assert gt.Git(repo).ok("rev-parse", "--absolute-git-dir")
+        yield
+    if why == "not mounted":
+        away.rename(linked)
+
+
+@pytest.mark.parametrize("why", ["not mounted", "somebody else's"])
+@pytest.mark.parametrize(
+    ("stop", "what", "finish"),
+    [
+        (stop_in_a_rebase, "a rebase", ("rebase", "--continue")),
+        (stop_in_a_bisect, "a bisect", ("bisect", "reset")),
+    ],
+    ids=["rebase", "bisect"],
+)
+def test_prune_keeps_a_branch_in_use_by_a_worktree_git_cannot_open(
+    workspace: Path,
+    remote: Path,
+    why: str,
+    stop: Callable[[Path], None],
+    what: str,
+    finish: tuple[str, ...],
+):
+    """What a worktree is in the middle of is on record in the repository it belongs to.
+
+    Asked in the worktree itself, there is no answer from one on a disk that is
+    not mounted, or one git will not open because somebody else owns it. That
+    was read as "nothing": the branch was deleted, and once the worktree was
+    back its rebase could not update the branch and its bisect had none to go
+    back to.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    git(repo, "switch", "-q", "wip")
+    linked = workspace.parent / "disk" / "wt-feature"
+    git(repo, "worktree", "add", "-q", str(linked), "feature")
+    stop(linked)
+
+    with out_of_reach(linked, repo, why):
+        planned = gt.prune_branches(repo, "repo", config(), run(gt.DRY))
+        actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert "refs/heads/feature" in local_branches(repo)
+    line = f"in use by the worktree at {linked}, which is in the middle of {what}"
+    assert [(a.target, a.detail, a.skipped) for a in planned] == [("feature", line, True)]
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [("feature", line, True)]
+    git(linked, *finish)
+    assert gt.current_branch(gt.Git(linked)) == "feature"
+
+
+def test_prune_keeps_a_branch_the_older_rebase_backend_is_replaying(workspace: Path, remote: Path):
+    """`git rebase --apply` keeps its state somewhere else, and stops on a conflict."""
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    git(repo, "switch", "-q", "wip")
+    commit(repo, "feature-two.txt", "something else")
+    git(repo, "switch", "-q", "feature")
+    with pytest.raises(subprocess.CalledProcessError):
+        git(repo, "rebase", "--apply", "wip")
+    assert (repo / ".git" / "rebase-apply").is_dir()
+
+    actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {repo}, which is in the middle of a rebase", True)
+    ]
+    git(repo, "rebase", "--abort")
+    assert gt.current_branch(gt.Git(repo)) == "feature"
+
+
+def test_prune_keeps_a_branch_a_rebase_of_another_one_is_going_to_move(
+    workspace: Path, remote: Path
+):
+    """With --update-refs a rebase moves the branches below the one it replays.
+
+    `feature` is merged and gone. `upper` was started on it, and is the one
+    being rebased.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    git(repo, "switch", "-q", "-c", "upper")
+    commit(repo, "upper.txt")
+    with pytest.raises(subprocess.CalledProcessError):
+        git(repo, "rebase", "--update-refs", "--force-rebase", "--exec", "false", "HEAD~2")
+    if not (repo / ".git" / "rebase-merge" / "update-refs").is_file():
+        pytest.skip("this git has no rebase --update-refs")
+
+    actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {repo}, which is in the middle of a rebase", True)
+    ]
+    git(repo, "rebase", "--abort")
+    assert gt.current_branch(gt.Git(repo)) == "upper"
+
+
+def test_prune_in_a_linked_worktree_keeps_the_branch_the_main_one_is_rebasing(
+    workspace: Path, remote: Path
+):
+    """A linked worktree is an entry of the workspace too, and sees the same branches."""
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    linked = workspace / "a-worktree"
+    git(repo, "worktree", "add", "-q", "-b", "side", str(linked), "wip")
+    stop_in_a_rebase(repo)
+
+    actions = gt.prune_branches(linked, "a-worktree", config(), run())
+
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {repo}, which is in the middle of a rebase", True)
+    ]
+
+
+def test_prune_keeps_a_branch_somebody_began_to_rebase_while_the_prompt_waited(
+    workspace: Path, remote: Path
+):
+    """Asked before the prompt and asked again after it, as for a checkout."""
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    git(repo, "switch", "-q", "wip")
+    linked = workspace / "wt-feature"
+
+    def answer(_prompt: str) -> str:
+        git(repo, "worktree", "add", "-q", str(linked), "feature")
+        stop_in_a_rebase(linked)
+        return "y"
+
+    decider = gt.Decider(gt.ASK, stream=io.StringIO(), prompt_input=answer)
+    actions = gt.prune_branches(repo, "repo", config(), decider)
+
+    assert "refs/heads/feature" in local_branches(repo)
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {linked}, which is in the middle of a rebase", True)
+    ]
+
+
+@pytest.mark.parametrize(
+    "what", ["worktrees", "worktrees/wt-side/gitdir", "worktrees/wt-side/BISECT_START"]
+)
+def test_prune_keeps_a_branch_when_the_record_of_a_worktree_cannot_be_read(
+    workspace: Path, remote: Path, what: str
+):
+    """What nobody can read is not the same as what is not there.
+
+    A symbolic link to itself stands in for it, because no permission bit stops
+    root.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+    git(repo, "worktree", "add", "-q", "-b", "side", str(workspace / "wt-side"), "wip")
+    unreadable = repo / ".git" / what
+    if unreadable.exists():
+        unreadable.rename(unreadable.with_name("moved-aside"))
+    unreadable.symlink_to(unreadable.name)
+
+    actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert "refs/heads/feature" in local_branches(repo)
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"kept: {unreadable} cannot be read, so a worktree may hold it", True)
+    ]
+    assert gt._reason_of(actions[0].detail) == "branches a worktree still has checked out"
+
+
+def test_prune_is_not_held_up_by_a_stray_file_among_the_records(workspace: Path, remote: Path):
+    """Finder leaves a .DS_Store wherever somebody has looked, .git/worktrees included."""
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+    git(repo, "worktree", "add", "-q", "-b", "side", str(workspace / "wt-side"), "wip")
+    (repo / ".git" / "worktrees" / ".DS_Store").write_bytes(b"\0")
+
+    actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert [(a.target, a.applied, a.error) for a in actions] == [("feature", True, None)]
+    assert "refs/heads/feature" not in local_branches(repo)
+
+
+@pytest.mark.parametrize("mode", [gt.DRY, gt.AUTO])
+@pytest.mark.parametrize(
+    "question", [("worktree", "list"), ("rev-parse", "--git-common-dir")], ids=" ".join
+)
 def test_prune_keeps_a_branch_when_git_cannot_say_who_holds_it(
-    workspace: Path, remote: Path, monkeypatch
+    workspace: Path, remote: Path, monkeypatch, question: tuple[str, str], mode: str
 ):
     """A question git failed to answer is not the answer "nobody"."""
     repo = workspace / "repo"
     make_merged_gone_branch(repo, remote, "feature")
     real = gt.Git.run
 
-    def no_worktree_list(self, *args, check=True):
-        if args[:2] == ("worktree", "list"):
+    def no_answer(self, *args, check=True):
+        if args[:2] == question:
             return subprocess.CompletedProcess(args, 128, "", "fatal: could not read")
         return real(self, *args, check=check)
 
-    monkeypatch.setattr(gt.Git, "run", no_worktree_list)
-    actions = gt.prune_branches(repo, "repo", config(), run())
+    monkeypatch.setattr(gt.Git, "run", no_answer)
+    actions = gt.prune_branches(repo, "repo", config(), run(mode))
 
     assert "refs/heads/feature" in local_branches(repo)
     assert [(a.target, a.detail, a.skipped) for a in actions] == [
