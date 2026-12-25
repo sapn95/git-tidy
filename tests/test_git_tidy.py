@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -867,6 +868,551 @@ def test_prune_deletes_unmerged_when_told_to(workspace: Path, remote: Path):
     assert any(a.applied for a in actions)
 
 
+def make_merged_gone_branch(repo: Path, remote: Path, name: str) -> str:
+    """A branch with a commit of its own, merged upstream and then deleted there.
+
+    Returns that commit. The checkout is left on `wip`, which does not contain
+    it, and the local main is left behind origin/main: where a repository with
+    work in progress sits. make_gone_branch puts no commit on its branch, so
+    "merged" there only ever meant "is where HEAD is".
+    """
+    git(repo, "branch", "wip")
+    git(repo, "switch", "-q", "-c", name)
+    commit(repo, f"{name}.txt")
+    git(repo, "push", "-q", "-u", "origin", name)
+    tip = git(repo, "rev-parse", "HEAD")
+    git(repo, "switch", "-q", "wip")
+    git(remote, "update-ref", "refs/heads/main", tip)
+    git(remote, "branch", "-D", name)
+    git(repo, "fetch", "-q", "--prune", "origin")
+    return tip
+
+
+def local_branches(repo: Path) -> list[str]:
+    return git(repo, "for-each-ref", "--format=%(refname)", "refs/heads").split()
+
+
+def test_prune_deletes_a_merged_branch_that_head_does_not_contain(workspace: Path, remote: Path):
+    """Merged means "in the trunk", for the deletion as for the plan.
+
+    With the upstream gone `git branch --delete` asks whether HEAD contains the
+    branch. A checkout that stays on a work branch never does, so the dry run
+    said "would delete", the apply said "not fully merged", and so did the next.
+    """
+    repo = workspace / "repo"
+    tip = make_merged_gone_branch(repo, remote, "feature")
+    assert git(repo, "merge-base", "--is-ancestor", tip, "refs/remotes/origin/main") == ""
+    assert tip not in git(repo, "rev-list", "HEAD").split()
+
+    planned = gt.prune_branches(repo, "repo", config(), run(gt.DRY))
+    assert [(a.target, a.detail) for a in planned] == [("feature", "would delete (upstream gone)")]
+
+    actions = gt.prune_branches(repo, "repo", config(), run())
+    assert [(a.target, a.detail, a.applied, a.error) for a in actions] == [
+        ("feature", "deleted (upstream gone)", True, None)
+    ]
+    assert "refs/heads/feature" not in local_branches(repo)
+    # And nothing is left that a later branch of that name would inherit.
+    assert "branch.feature." not in git(repo, "config", "--list")
+    assert gt.prune_branches(repo, "repo", config(), run()) == []
+
+
+def test_prune_deletes_a_merged_branch_from_a_linked_worktree(workspace: Path, remote: Path):
+    """A linked worktree is an entry of the workspace, and its HEAD is its own branch."""
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+    linked = workspace / "a-worktree"
+    git(repo, "worktree", "add", "-q", "-b", "side", str(linked), "wip")
+
+    actions = gt.prune_branches(linked, "a-worktree", config(), run())
+    assert [(a.target, a.applied, a.error) for a in actions] == [("feature", True, None)]
+    assert "refs/heads/feature" not in local_branches(repo)
+
+
+def test_prune_deletes_the_commit_it_checked_and_no_other(
+    workspace: Path, remote: Path, monkeypatch
+):
+    """The branch has to hold the commit that was found in the trunk, or it stays.
+
+    Moved here by hand at the one moment that matters: after the last question
+    has been answered, before git deletes.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+    commit(repo, "late.txt")  # on wip, and in no trunk
+    late = git(repo, "rev-parse", "HEAD")
+    real = gt.Git.run
+
+    def moving(self, *args, check=True):
+        if args[0] == "update-ref":
+            git(repo, "update-ref", "refs/heads/feature", late)
+        return real(self, *args, check=check)
+
+    monkeypatch.setattr(gt.Git, "run", moving)
+    actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert git(repo, "rev-parse", "refs/heads/feature") == late
+    assert [(a.target, a.applied, a.skipped, a.error) for a in actions] == [
+        ("feature", False, True, None)
+    ]
+    assert actions[0].detail == "kept: it moved to another commit while it was being deleted"
+    assert gt._reason_of(actions[0].detail) == "branches that moved while they were being deleted"
+    # It is still the branch it was: the upstream it lost is still on record.
+    assert "branch.feature.merge=refs/heads/feature" in git(repo, "config", "--list")
+
+
+def test_prune_asks_about_the_commit_it_is_going_to_delete(
+    workspace: Path, remote: Path, monkeypatch
+):
+    """The question and the deletion are about one commit, whatever the name does.
+
+    The branch grows while the prompt waits, and then points at its old, merged
+    commit for exactly as long as the containment question takes. Asked about
+    the name, the answer is "merged", and the commit that goes is the new one.
+    """
+    repo = workspace / "repo"
+    merged = make_merged_gone_branch(repo, remote, "feature")
+    commit(repo, "late.txt")  # on wip, and in no trunk
+    late = git(repo, "rev-parse", "HEAD")
+    real = gt.Git.run
+    grown: list[bool] = []
+
+    def answer(_prompt: str) -> str:
+        git(repo, "update-ref", "refs/heads/feature", late)
+        grown.append(True)
+        return "y"
+
+    def flickering(self, *args, check=True):
+        if not grown or args[0] != "merge-base":
+            return real(self, *args, check=check)
+        git(repo, "update-ref", "refs/heads/feature", merged)
+        try:
+            return real(self, *args, check=check)
+        finally:
+            git(repo, "update-ref", "refs/heads/feature", late)
+
+    monkeypatch.setattr(gt.Git, "run", flickering)
+    decider = gt.Decider(gt.ASK, stream=io.StringIO(), prompt_input=answer)
+    actions = gt.prune_branches(repo, "repo", config(), decider)
+
+    assert git(repo, "rev-parse", "refs/heads/feature") == late
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", "kept: 1 commit not in origin/main", True)
+    ]
+
+
+def test_prune_keeps_a_commit_made_on_the_branch_while_the_prompt_waited(
+    workspace: Path, remote: Path
+):
+    """The same question as before the prompt, asked again after it.
+
+    No worktree is involved here. The checkout itself was on the branch for a
+    moment, which is all a commit takes.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+
+    def answer(_prompt: str) -> str:
+        git(repo, "switch", "-q", "feature")
+        commit(repo, "late.txt")
+        git(repo, "switch", "-q", "wip")
+        return "y"
+
+    decider = gt.Decider(gt.ASK, stream=io.StringIO(), prompt_input=answer)
+    actions = gt.prune_branches(repo, "repo", config(), decider)
+
+    assert git(repo, "log", "-1", "--format=%s", "refs/heads/feature") == "add late.txt"
+    assert [(a.target, a.skipped, a.error) for a in actions] == [("feature", True, None)]
+    assert actions[0].detail == "kept: 1 commit not in origin/main"
+
+
+@pytest.mark.parametrize("where", ["here", "in a worktree"])
+def test_prune_keeps_a_branch_checked_out_while_the_prompt_waited(
+    workspace: Path, remote: Path, where: str
+):
+    """What `git branch --delete` asked for itself, and update-ref does not.
+
+    Deleted under a checkout, the branch leaves it on a name that no longer
+    exists: "No commits yet", with every file staged as new.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+    linked = workspace / "wt-feature"
+
+    def answer(_prompt: str) -> str:
+        if where == "here":
+            git(repo, "switch", "-q", "feature")
+        else:
+            git(repo, "worktree", "add", "-q", str(linked), "feature")
+        return "y"
+
+    decider = gt.Decider(gt.ASK, stream=io.StringIO(), prompt_input=answer)
+    actions = gt.prune_branches(repo, "repo", config(), decider)
+
+    assert "refs/heads/feature" in local_branches(repo)
+    assert [(a.target, a.skipped, a.error) for a in actions] == [("feature", True, None)]
+    assert actions[0].detail == f"in use by the worktree at {repo if where == 'here' else linked}"
+    assert gt._reason_of(actions[0].detail) == "branches a worktree still has checked out"
+
+
+def make_merged_gone_branch_under_work(repo: Path, remote: Path, name: str) -> str:
+    """Like make_merged_gone_branch, with two commits and the checkout left on the branch."""
+    git(repo, "branch", "wip")
+    git(repo, "switch", "-q", "-c", name)
+    commit(repo, f"{name}-one.txt")
+    commit(repo, f"{name}-two.txt")
+    git(repo, "push", "-q", "-u", "origin", name)
+    tip = git(repo, "rev-parse", "HEAD")
+    git(remote, "update-ref", "refs/heads/main", tip)
+    git(remote, "branch", "-D", name)
+    git(repo, "fetch", "-q", "--prune", "origin")
+    return tip
+
+
+def stop_in_a_rebase(checkout: Path) -> None:
+    """Replay the last commit and stop after it, as an `edit` or a failed `exec` does."""
+    stopped = subprocess.run(
+        ["git", "-C", str(checkout), "rebase", "--force-rebase", "--exec", "false", "HEAD~1"],
+        check=False,
+        capture_output=True,
+        env={**os.environ, **GIT_ENV},
+    )
+    assert stopped.returncode != 0
+    assert gt.current_branch(gt.Git(checkout)) == ""  # detached, as far as anybody can see
+
+
+def stop_in_a_bisect(checkout: Path) -> None:
+    """Start a bisect between `wip` and the branch, and leave it at its first question."""
+    git(checkout, "bisect", "start")
+    git(checkout, "bisect", "bad")
+    git(checkout, "bisect", "good", "wip")
+    assert gt.current_branch(gt.Git(checkout)) == ""
+
+
+@pytest.mark.parametrize("mode", [gt.DRY, gt.AUTO])
+def test_prune_keeps_a_branch_that_is_being_rebased(workspace: Path, remote: Path, mode: str):
+    """git refuses to delete it, and so must a deletion that does not go through git's.
+
+    The checkout is detached while the rebase runs, so nothing that asks which
+    branch is checked out sees it. Deleted here, the rebase ended with "could
+    not update refs/heads/feature" and its reworked commits on no branch.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    stop_in_a_rebase(repo)
+
+    actions = gt.prune_branches(repo, "repo", config(), run(mode))
+
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {repo}, which is in the middle of a rebase", True)
+    ]
+    assert gt._reason_of(actions[0].detail) == "branches a worktree still has checked out"
+    git(repo, "rebase", "--continue")
+    assert gt.current_branch(gt.Git(repo)) == "feature"
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_prune_keeps_a_branch_a_linked_worktree_is_rebasing(
+    workspace: Path, remote: Path, relative: bool
+):
+    """The same from next door: prune runs in the main checkout, the rebase in a worktree.
+
+    Which worktree that is, git has on record as a path, and with
+    worktree.useRelativePaths as one that starts at the record.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    git(repo, "switch", "-q", "wip")
+    linked = workspace / "wt-feature"
+    git(repo, "worktree", "add", "-q", str(linked), "feature")
+    if relative:
+        pointer = repo / ".git" / "worktrees" / "wt-feature" / "gitdir"
+        pointer.write_text(f"{os.path.relpath(linked / '.git', pointer.parent)}\n", "utf-8")
+    stop_in_a_rebase(linked)
+    assert gt._checked_out_elsewhere(gt.Git(repo), "feature") is None
+
+    actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {linked}, which is in the middle of a rebase", True)
+    ]
+    git(linked, "rebase", "--continue")
+    assert gt.current_branch(gt.Git(linked)) == "feature"
+
+
+@pytest.mark.parametrize("forced", [False, True])
+def test_prune_keeps_a_branch_that_is_being_bisected(workspace: Path, remote: Path, forced: bool):
+    """`git bisect reset` goes back to the branch the bisect started on, if it is still there.
+
+    With --force as well: git's own deletion refuses there, and a branch
+    somebody is working on is a branch to keep, not an error.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    stop_in_a_bisect(repo)
+    cfg = config(branches={"require_merged": not forced})
+
+    actions = gt.prune_branches(repo, "repo", cfg, run(), fetched=True)
+
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {repo}, which is in the middle of a bisect", True)
+    ]
+    git(repo, "bisect", "reset")
+    assert gt.current_branch(gt.Git(repo)) == "feature"
+
+
+@contextlib.contextmanager
+def out_of_reach(linked: Path, repo: Path, why: str) -> Iterator[None]:
+    """Make git unable to open the worktree at `linked`, and only that one, for a while."""
+    away = linked.with_name(f"{linked.name}-unplugged")
+    trusted = linked.with_name("gitconfig")
+    with pytest.MonkeyPatch.context() as patch:
+        if why == "not mounted":
+            linked.rename(away)
+        else:
+            # git's own switch for its tests, because only root could give the
+            # files to somebody else. Everything is, except what is trusted.
+            trusted.write_text(f"[safe]\n\tdirectory = {repo}\n", encoding="utf-8")
+            patch.setenv("GIT_CONFIG_GLOBAL", str(trusted))
+            patch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        assert not gt.Git(linked).ok("rev-parse", "--absolute-git-dir")
+        assert gt.Git(repo).ok("rev-parse", "--absolute-git-dir")
+        yield
+    if why == "not mounted":
+        away.rename(linked)
+
+
+@pytest.mark.parametrize("why", ["not mounted", "somebody else's"])
+@pytest.mark.parametrize(
+    ("stop", "what", "finish"),
+    [
+        (stop_in_a_rebase, "a rebase", ("rebase", "--continue")),
+        (stop_in_a_bisect, "a bisect", ("bisect", "reset")),
+    ],
+    ids=["rebase", "bisect"],
+)
+def test_prune_keeps_a_branch_in_use_by_a_worktree_git_cannot_open(
+    workspace: Path,
+    remote: Path,
+    why: str,
+    stop: Callable[[Path], None],
+    what: str,
+    finish: tuple[str, ...],
+):
+    """What a worktree is in the middle of is on record in the repository it belongs to.
+
+    Asked in the worktree itself, there is no answer from one on a disk that is
+    not mounted, or one git will not open because somebody else owns it. That
+    was read as "nothing": the branch was deleted, and once the worktree was
+    back its rebase could not update the branch and its bisect had none to go
+    back to.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    git(repo, "switch", "-q", "wip")
+    linked = workspace.parent / "disk" / "wt-feature"
+    git(repo, "worktree", "add", "-q", str(linked), "feature")
+    stop(linked)
+
+    with out_of_reach(linked, repo, why):
+        planned = gt.prune_branches(repo, "repo", config(), run(gt.DRY))
+        actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert "refs/heads/feature" in local_branches(repo)
+    line = f"in use by the worktree at {linked}, which is in the middle of {what}"
+    assert [(a.target, a.detail, a.skipped) for a in planned] == [("feature", line, True)]
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [("feature", line, True)]
+    git(linked, *finish)
+    assert gt.current_branch(gt.Git(linked)) == "feature"
+
+
+def test_prune_keeps_a_branch_the_older_rebase_backend_is_replaying(workspace: Path, remote: Path):
+    """`git rebase --apply` keeps its state somewhere else, and stops on a conflict."""
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    git(repo, "switch", "-q", "wip")
+    commit(repo, "feature-two.txt", "something else")
+    git(repo, "switch", "-q", "feature")
+    with pytest.raises(subprocess.CalledProcessError):
+        git(repo, "rebase", "--apply", "wip")
+    assert (repo / ".git" / "rebase-apply").is_dir()
+
+    actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {repo}, which is in the middle of a rebase", True)
+    ]
+    git(repo, "rebase", "--abort")
+    assert gt.current_branch(gt.Git(repo)) == "feature"
+
+
+def test_prune_keeps_a_branch_a_rebase_of_another_one_is_going_to_move(
+    workspace: Path, remote: Path
+):
+    """With --update-refs a rebase moves the branches below the one it replays.
+
+    `feature` is merged and gone. `upper` was started on it, and is the one
+    being rebased.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    git(repo, "switch", "-q", "-c", "upper")
+    commit(repo, "upper.txt")
+    with pytest.raises(subprocess.CalledProcessError):
+        git(repo, "rebase", "--update-refs", "--force-rebase", "--exec", "false", "HEAD~2")
+    if not (repo / ".git" / "rebase-merge" / "update-refs").is_file():
+        pytest.skip("this git has no rebase --update-refs")
+
+    actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {repo}, which is in the middle of a rebase", True)
+    ]
+    git(repo, "rebase", "--abort")
+    assert gt.current_branch(gt.Git(repo)) == "upper"
+
+
+def test_prune_in_a_linked_worktree_keeps_the_branch_the_main_one_is_rebasing(
+    workspace: Path, remote: Path
+):
+    """A linked worktree is an entry of the workspace too, and sees the same branches."""
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    linked = workspace / "a-worktree"
+    git(repo, "worktree", "add", "-q", "-b", "side", str(linked), "wip")
+    stop_in_a_rebase(repo)
+
+    actions = gt.prune_branches(linked, "a-worktree", config(), run())
+
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {repo}, which is in the middle of a rebase", True)
+    ]
+
+
+def test_prune_keeps_a_branch_somebody_began_to_rebase_while_the_prompt_waited(
+    workspace: Path, remote: Path
+):
+    """Asked before the prompt and asked again after it, as for a checkout."""
+    repo = workspace / "repo"
+    make_merged_gone_branch_under_work(repo, remote, "feature")
+    git(repo, "switch", "-q", "wip")
+    linked = workspace / "wt-feature"
+
+    def answer(_prompt: str) -> str:
+        git(repo, "worktree", "add", "-q", str(linked), "feature")
+        stop_in_a_rebase(linked)
+        return "y"
+
+    decider = gt.Decider(gt.ASK, stream=io.StringIO(), prompt_input=answer)
+    actions = gt.prune_branches(repo, "repo", config(), decider)
+
+    assert "refs/heads/feature" in local_branches(repo)
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"in use by the worktree at {linked}, which is in the middle of a rebase", True)
+    ]
+
+
+@pytest.mark.parametrize(
+    "what", ["worktrees", "worktrees/wt-side/gitdir", "worktrees/wt-side/BISECT_START"]
+)
+def test_prune_keeps_a_branch_when_the_record_of_a_worktree_cannot_be_read(
+    workspace: Path, remote: Path, what: str
+):
+    """What nobody can read is not the same as what is not there.
+
+    A symbolic link to itself stands in for it, because no permission bit stops
+    root.
+    """
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+    git(repo, "worktree", "add", "-q", "-b", "side", str(workspace / "wt-side"), "wip")
+    unreadable = repo / ".git" / what
+    if unreadable.exists():
+        unreadable.rename(unreadable.with_name("moved-aside"))
+    unreadable.symlink_to(unreadable.name)
+
+    actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert "refs/heads/feature" in local_branches(repo)
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", f"kept: {unreadable} cannot be read, so a worktree may hold it", True)
+    ]
+    assert gt._reason_of(actions[0].detail) == "branches a worktree still has checked out"
+
+
+def test_prune_is_not_held_up_by_a_stray_file_among_the_records(workspace: Path, remote: Path):
+    """Finder leaves a .DS_Store wherever somebody has looked, .git/worktrees included."""
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+    git(repo, "worktree", "add", "-q", "-b", "side", str(workspace / "wt-side"), "wip")
+    (repo / ".git" / "worktrees" / ".DS_Store").write_bytes(b"\0")
+
+    actions = gt.prune_branches(repo, "repo", config(), run())
+
+    assert [(a.target, a.applied, a.error) for a in actions] == [("feature", True, None)]
+    assert "refs/heads/feature" not in local_branches(repo)
+
+
+@pytest.mark.parametrize("mode", [gt.DRY, gt.AUTO])
+@pytest.mark.parametrize(
+    "question", [("worktree", "list"), ("rev-parse", "--git-common-dir")], ids=" ".join
+)
+def test_prune_keeps_a_branch_when_git_cannot_say_who_holds_it(
+    workspace: Path, remote: Path, monkeypatch, question: tuple[str, str], mode: str
+):
+    """A question git failed to answer is not the answer "nobody"."""
+    repo = workspace / "repo"
+    make_merged_gone_branch(repo, remote, "feature")
+    real = gt.Git.run
+
+    def no_answer(self, *args, check=True):
+        if args[:2] == question:
+            return subprocess.CompletedProcess(args, 128, "", "fatal: could not read")
+        return real(self, *args, check=check)
+
+    monkeypatch.setattr(gt.Git, "run", no_answer)
+    actions = gt.prune_branches(repo, "repo", config(), run(mode))
+
+    assert "refs/heads/feature" in local_branches(repo)
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("feature", "kept: git could not list the worktrees, so one of them may hold it", True)
+    ]
+    assert gt._reason_of(actions[0].detail) == "branches a worktree still has checked out"
+
+
+def test_prune_never_measures_the_trunk_against_itself(workspace: Path, remote: Path):
+    """A branch is always contained in itself, which proves nothing about it.
+
+    With no origin/main to compare against, the local main stands in for it.
+    For the local main that is a comparison with itself, and it used to be
+    git's check against HEAD, of all things, that kept its commits.
+    """
+    repo = workspace / "repo"
+    commit(repo, "local.txt")
+    only_here = git(repo, "rev-parse", "HEAD")
+    git(repo, "switch", "-q", "--detach", "HEAD~1")
+    git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    cfg = config(branches={"keep": []})
+
+    actions = gt.prune_branches(repo, "repo", cfg, run())
+
+    assert git(repo, "rev-parse", "refs/heads/main") == only_here
+    assert [(a.target, a.detail, a.skipped) for a in actions] == [
+        ("main", "kept: it is main itself, and there is no origin/main to compare against", True)
+    ]
+    assert gt._reason_of(actions[0].detail) == "branches with no trunk to compare against"
+
+
+def test_a_branch_is_never_deleted_without_a_commit_to_delete_it_at(workspace: Path):
+    """update-ref reads an empty old value as "whatever is there"."""
+    repo = workspace / "repo"
+    git(repo, "branch", "scratch")
+    for no_commit in ("", "0" * 40, "refs/heads/scratch"):
+        with pytest.raises(gt.Failure, match="no commit to delete scratch at"):
+            gt._delete_at(gt.Git(repo), "scratch", no_commit)
+    assert "refs/heads/scratch" in local_branches(repo)
+
+
 def test_prune_honours_keep(workspace: Path, remote: Path):
     repo = workspace / "repo"
     make_gone_branch(repo, remote, "release/1.0")
@@ -1218,8 +1764,8 @@ def test_a_branch_that_vanishes_just_before_the_delete_is_not_an_error(
     make_gone_branch(repo, remote, "feature")
     original = gt._unmerged_reason
 
-    def merged_then_vanish(g, branch, trunk, remote_name):
-        verdict = original(g, branch, trunk, remote_name)
+    def merged_then_vanish(g, branch, trunk, remote_name, *commit):
+        verdict = original(g, branch, trunk, remote_name, *commit)
         git(repo, "branch", "-D", branch.name)
         return verdict
 
@@ -2269,8 +2815,8 @@ def test_unmerged_branches_are_not_deleted_on_stale_information(workspace: Path,
     assert any(a.applied for a in actions)
 
 
-def test_a_merged_check_uses_git_own_verification(workspace: Path, remote: Path):
-    """--delete without --force makes git re-check containment as it deletes."""
+def test_a_merged_check_is_repeated_as_it_deletes(workspace: Path, remote: Path):
+    """Containment is asked again at the deletion, about the commit that is deleted."""
     repo = workspace / "repo"
     make_gone_branch(repo, remote, "feature")
     actions = gt.prune_branches(repo, "repo", config(), run(), fetched=True)

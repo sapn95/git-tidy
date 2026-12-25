@@ -2930,7 +2930,7 @@ def _consider_branches(
         if any(fnmatch.fnmatch(branch.name, pattern) for pattern in rules["keep"]):
             continue
         if branch.name == head:
-            continue  # git refuses to delete the checked-out branch anyway
+            continue  # never the checked-out branch; _in_use_now asks again later
         if branch.gone and rules["prune_gone"]:
             reason = "upstream gone"
         elif branch.local_only and rules["prune_local_only"]:
@@ -2944,6 +2944,14 @@ def _consider_branches(
         kept = _why_keep(git, branch, trunk, remote, reason, rules, fetched)
         if kept is not None:
             actions.append(Action("branch", name, branch.name, kept, skipped=True))
+            continue
+
+        # Asked before the branch is proposed, so that a dry run says what
+        # the apply will do, and for --force as well: nothing is wrong with a
+        # branch somebody is working on, and git's refusal would be an error.
+        busy = _worktree_busy_with(git, branch.name)
+        if busy is not None:
+            actions.append(Action("branch", name, branch.name, busy, skipped=True))
             continue
 
         # A branch checked out in a linked worktree cannot be deleted either.
@@ -3132,7 +3140,7 @@ def _delete_the_branch(
     rules: dict[str, Any],
     decider: Decider,
     actions: list[Action],
-    recheck: Callable[[], str | None],
+    recheck: Callable[[str], str | None],
 ) -> None:
     """Delete one branch that has already passed every test that keeps it."""
     # One action for one outcome, named on the branch, including the
@@ -3151,39 +3159,74 @@ def _delete_the_branch(
     if not decider.allow(action):
         actions.append(action)
         return
-    if held_by:
-        if not _remove_worktree(git, name, branch, held_by, actions):
-            return
-        # Asked again, because the gap between the first answer and here is now
-        # as long as a prompt somebody can commit in: a commit made in the
-        # worktree while --ask waited is inside the branch and outside the
-        # trunk, and the --force below would take it. The worktree is gone by
-        # then, so the line says so — a checkout can be made again, a commit
-        # that exists nowhere else cannot.
-        kept_now = recheck()
-        if kept_now is not None:
-            actions.append(
-                Action(
-                    "branch",
-                    name,
-                    branch,
-                    f"{kept_now}, and the worktree at {held_by} has already been removed",
-                    skipped=True,
-                )
-            )
-            return
-    # --delete without --force makes git re-check containment at the moment
-    # of deletion, which closes the gap between the check above and here.
-    # --force is only used where containment was deliberately waived, or
-    # where this run has already proved more than git is about to check: a
-    # branch whose upstream is gone makes `git branch --delete` fall back to
-    # containment in HEAD, so a HEAD behind the trunk refused a branch
-    # _why_keep had just found contained in origin/main — after its worktree
-    # had been removed for it.
-    args = ["branch", "--delete", branch]
-    if not rules["require_merged"] or held_by:
-        args.insert(2, "--force")
-    result = git.run(*args, check=False)
+    if held_by and not _remove_worktree(git, name, branch, held_by, actions):
+        return
+    if rules["require_merged"]:
+        _delete_if_still_merged(git, name, branch, reason, held_by, action, actions, recheck)
+        return
+    # Containment was deliberately waived, so there is nothing to prove and
+    # git's own deletion is the whole of it.
+    result = git.run("branch", "--delete", "--force", branch, check=False)
+    _say_what_became_of(git, action, branch, reason, result)
+    actions.append(action)
+
+
+def _delete_if_still_merged(
+    git: Git,
+    name: str,
+    branch: str,
+    reason: str,
+    held_by: str | None,
+    action: Action,
+    actions: list[Action],
+    recheck: Callable[[str], str | None],
+) -> None:
+    """Ask once more whether the branch is in the trunk, and delete what was asked about."""
+    # Read once. From here on the question and the deletion are both about
+    # this commit, not about whatever the name points at by then.
+    tip = _tip_of(git, branch)
+    if not tip:
+        # Nothing to ask about and nothing to delete. Either another worker
+        # sharing this ref store got to the branch first, which is the outcome
+        # that was wanted, or it is there and cannot be read.
+        if git.ok("show-ref", "--verify", "--quiet", f"refs/heads/{branch}"):
+            action.error = "the commit it points at could not be read"
+        else:
+            action.skipped = True
+            action.detail = f"already deleted ({reason})"
+        actions.append(action)
+        return
+    # Where a worktree has been removed for the branch, a line that keeps it
+    # says so — a checkout can be made again, a commit that exists nowhere
+    # else cannot.
+    spent = f", and the worktree at {held_by} has already been removed" if held_by else ""
+    # Asked again, because the gap between the first answer and here is as
+    # long as a prompt somebody can commit in: a commit made while --ask
+    # waited is inside the branch and outside the trunk.
+    kept_now = recheck(tip) or _in_use_now(git, branch)
+    if kept_now is not None:
+        actions.append(Action("branch", name, branch, f"{kept_now}{spent}", skipped=True))
+        return
+    result = _delete_at(git, branch, tip)
+    if result.returncode != 0 and _tip_of(git, branch) not in ("", tip):
+        # git declined because the branch no longer points at the commit that
+        # was checked. Nothing is wrong and nothing is lost: somebody is still
+        # using it, and the next run asks about it afresh.
+        action.skipped = True
+        action.detail = f"kept: it moved to another commit while it was being deleted{spent}"
+    else:
+        _say_what_became_of(git, action, branch, reason, result)
+    actions.append(action)
+
+
+def _say_what_became_of(
+    git: Git,
+    action: Action,
+    branch: str,
+    reason: str,
+    result: subprocess.CompletedProcess[str],
+) -> None:
+    """Write the outcome of a deletion onto its action."""
     if result.returncode == 0:
         action.applied = True
         action.detail = f"deleted ({reason})"
@@ -3196,7 +3239,147 @@ def _delete_the_branch(
         action.detail = f"already deleted ({reason})"
     else:
         action.error = last_line(result)
-    actions.append(action)
+
+
+def _tip_of(git: Git, branch: str) -> str:
+    """The commit id a branch points at this moment, or "" when it is not there."""
+    return git.out("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
+
+
+def _in_use_now(git: Git, branch: str) -> str | None:
+    """Why a branch cannot go because a checkout sits on it, or None.
+
+    `git branch --delete` asks this itself. _delete_at does not go through it,
+    so the question is put here, at the last moment before the deletion: a
+    branch checked out since it was listed would otherwise leave that checkout
+    on a branch that does not exist. A rebase or a bisect of the branch counts
+    as a checkout of it, as it does for git.
+    """
+    # One wording for both, and the one _worktree_in_the_way uses, so the
+    # summary files them where it files every other branch a checkout holds.
+    here = git.path if current_branch(git) == branch else None
+    where = here or _checked_out_elsewhere(git, branch)
+    if where is not None:
+        return f"in use by the worktree at {where}"
+    return _worktree_busy_with(git, branch)
+
+
+def _worktree_busy_with(git: Git, branch: str) -> str | None:
+    """Why a branch stays because a worktree is rebasing or bisecting it, or None.
+
+    `git branch --delete` refuses such a branch ("used by worktree at ...").
+    `git worktree list` shows that worktree as detached, so neither
+    current_branch nor _checked_out_elsewhere sees it, and update-ref does
+    not ask. Deleted under it, the rebase ends with "could not update
+    refs/heads/<branch>", its reworked commits on no branch, and `git bisect
+    reset` has no branch to go back to.
+
+    The files are the ones git reads for the same question: the branch a
+    rebase is replaying, under either backend, the branches a rebase with
+    --update-refs is going to move, and the branch a bisect was started on.
+    """
+    ref = f"refs/heads/{branch}"
+    try:
+        states = _worktree_states(git)
+        if not states:
+            # There is always one, the main working tree. An empty list is git
+            # failing to answer, and "nobody holds it" is not what that means:
+            # git's own deletion would have failed with it.
+            return "kept: git could not list the worktrees, so one of them may hold it"
+        for where, state in states:
+            rebasing = (
+                _lines_of(state / "rebase-merge" / "head-name")
+                + _lines_of(state / "rebase-apply" / "head-name")
+                + _lines_of(state / "rebase-merge" / "update-refs")
+            )
+            if ref in rebasing:
+                return f"in use by the worktree at {where}, which is in the middle of a rebase"
+            # A bisect writes the name as it was given: `feature`, not the ref.
+            if {branch, ref} & set(_lines_of(state / "BISECT_START")):
+                return f"in use by the worktree at {where}, which is in the middle of a bisect"
+    except OSError as exc:
+        # It is there and cannot be read, which is no answer either.
+        return f"kept: {exc.filename} cannot be read, so a worktree may hold it"
+    return None
+
+
+def _worktree_states(git: Git) -> list[tuple[str, Path]]:
+    """Every worktree of this ref store, as (its path, where git keeps its state).
+
+    Empty when git could not say. The state of a linked worktree is in the
+    record its repository has of it, .git/worktrees/<id>, and is read there, as
+    git does. Asked in the worktree itself, the question has no answer from one
+    on a disk that is not mounted, or from one git will not open because
+    somebody else owns it, and either can be in the middle of a rebase.
+    """
+    entries = _worktrees(git)
+    common = git.path / git.out("rev-parse", "--git-common-dir", check=False)
+    if not entries or not (common / "HEAD").exists():
+        # No answer, or one that is no git directory. Looked at before it is
+        # believed, because nothing is ever going on in a place that is not
+        # there, and an empty answer would name this checkout.
+        return []
+    states = [(entries[0][0], common)]
+    try:
+        records = sorted((common / "worktrees").iterdir())
+    except FileNotFoundError:
+        records = []  # not there before the first `git worktree add`
+    for record in records:
+        # "<the worktree>/.git", relative to the record where git was told to
+        # write it so (worktree.useRelativePaths).
+        pointer = "".join(_lines_of(record / "gitdir"))
+        where = Path(os.path.normpath(record / pointer)).parent if pointer else record
+        states.append((str(where), record))
+    return states
+
+
+def _lines_of(path: Path) -> list[str]:
+    """The lines of one of git's small state files, or none when it is not there.
+
+    Raises when it is there and cannot be read, which is not the same.
+    """
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def _delete_at(git: Git, branch: str, tip: str) -> subprocess.CompletedProcess[str]:
+    """Delete a branch if, and only if, it still points at `tip`.
+
+    Not `git branch --delete`, which was here before and asks a different
+    question. Once the upstream of a branch is gone, and for a branch that
+    never had one, git checks containment in HEAD and not in the trunk. So a
+    branch _why_keep had found contained in origin/main was refused as "not
+    fully merged" wherever HEAD did not happen to contain it too: a checkout
+    left on a work branch, a linked worktree, a local trunk behind its remote.
+    The dry run had promised the deletion, the apply failed on it, and the next
+    run did the same.
+
+    Nor `git branch --delete --force` after asking again, which leaves a moment
+    between the answer and the deletion in which the name can come to mean
+    another commit. update-ref takes the commit that was checked as the value
+    the ref must still hold and declines otherwise, so what is deleted is
+    exactly what was found in the trunk.
+    """
+    if not re.fullmatch(r"[0-9a-f]{40,64}", tip) or not tip.strip("0"):
+        # update-ref reads an empty old value, and one of all zeros, as "do not
+        # care", and would delete whatever the branch holds.
+        raise Failure(f"no commit to delete {branch} at")
+    # --no-deref: a branch that is a symbolic ref to another one is itself what
+    # goes, as with `git branch --delete`, and never the branch it points at.
+    result = git.run("update-ref", "--no-deref", "-d", f"refs/heads/{branch}", tip, check=False)
+    if result.returncode == 0:
+        # The other half of what `git branch --delete` does. Left behind, the
+        # section would hand its upstream — a branch the remote has deleted —
+        # to the next branch somebody creates under this name, which would
+        # then be marked [gone] from its first commit. There is no section for
+        # a branch that never tracked anything, and git says so; that is fine.
+        # Not looked at for another reason too: a second worker on the same ref
+        # store can hold the config lock at this moment, and the section then
+        # stays. git's own deletion only warns there as well.
+        git.run("config", "--remove-section", f"branch.{branch}", check=False)
+    return result
 
 
 # The branch was there when it was listed and is not there now: another worker
@@ -3213,10 +3396,16 @@ def _why_keep(
     reason: str,
     rules: dict[str, Any],
     fetched: bool,
+    tip: str = "",
 ) -> str | None:
-    """The message to report instead of deleting, or None to go ahead."""
+    """The message to report instead of deleting, or None to go ahead.
+
+    `tip` is the commit to ask about, for a caller that is about to delete
+    exactly that commit. Without it the question is about the branch as it
+    stands.
+    """
     if rules["require_merged"]:
-        return _keep_reason(git, branch, trunk, remote, reason)
+        return _keep_reason(git, branch, trunk, remote, reason, tip)
     if not fetched:
         # Without the containment check, the only thing between this branch and
         # deletion is the [gone] mark — a cached observation. If it predates this
@@ -3230,16 +3419,18 @@ def _why_keep(
 
 
 def _keep_reason(
-    git: Git, branch: BranchInfo, trunk: str | None, remote: str, reason: str
+    git: Git, branch: BranchInfo, trunk: str | None, remote: str, reason: str, tip: str = ""
 ) -> str | None:
     """The message to report, or None when the branch may go."""
-    kept = _unmerged_reason(git, branch, trunk, remote)
+    kept = _unmerged_reason(git, branch, trunk, remote, tip)
     if kept is VANISHED:
         return f"already deleted ({reason})"
     return None if kept is None else str(kept)
 
 
-def _unmerged_reason(git: Git, branch: BranchInfo, trunk: str | None, remote: str) -> Any:
+def _unmerged_reason(
+    git: Git, branch: BranchInfo, trunk: str | None, remote: str, tip: str = ""
+) -> Any:
     """Why this branch must be kept, None when it is safe to delete.
 
     Returns VANISHED when the branch has disappeared underneath us, which a
@@ -3254,11 +3445,20 @@ def _unmerged_reason(git: Git, branch: BranchInfo, trunk: str | None, remote: st
         shown, trunk_ref = trunk, f"refs/heads/{trunk}"
         if not git.ok("show-ref", "--verify", "--quiet", trunk_ref):
             return f"kept: no {trunk} to compare against"
+        if branch.name == trunk:
+            # The local trunk stands in for a remote one that is not there,
+            # and this is the local trunk: a branch is always contained in
+            # itself, so the test below would pass whatever it holds. git's
+            # own check against HEAD used to be all that stopped the deletion.
+            return (
+                f"kept: it is {trunk} itself, and there is no {remote}/{trunk} to compare against"
+            )
     # refs/heads/, because git resolves a bare name as a tag first: a tag called
     # `feature` made every one of these walk the tag instead of the branch, and
     # doctor then reported nothing at all about the branch's unpushed commits.
     # current_branch and list_branches already knew this; the walks did not.
-    head = f"refs/heads/{branch.name}"
+    # A commit id, where the caller pinned one, is as unambiguous as a name gets.
+    head = tip or f"refs/heads/{branch.name}"
     if git.ok("merge-base", "--is-ancestor", head, trunk_ref):
         return None
     unpushed = git.out("rev-list", "--count", f"{trunk_ref}..{head}", check=False)
@@ -5989,10 +6189,12 @@ REASONS: tuple[tuple[str, str], ...] = (
     ("checked out in the worktree", "detached HEADs whose trunk another worktree holds"),
     ("in use by the main working tree", "branches the main working tree has checked out"),
     ("in use by the worktree", "branches a worktree still has checked out"),
+    ("may hold it", "branches a worktree still has checked out"),
     ("uncommitted work in", "submodules with uncommitted work"),
     ("would be replaced", "a local file the incoming commits would overwrite"),
     ("kept: contains", "directories holding something that must not go"),
     ("on no branch", "commits on a detached HEAD and no branch"),
+    ("moved to another commit", "branches that moved while they were being deleted"),
     ("cannot check merged", "branches with no trunk to compare against"),
     ("to compare against", "branches with no trunk to compare against"),
     ("not a quarantine", "directories under the quarantine that are not ours"),
