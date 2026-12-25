@@ -826,6 +826,52 @@ def test_an_upstream_git_named_itself_goes_back_to_git_as_it_came(workspace: Pat
     assert [a.detail for a in actions if a.kind == "update"] == ["fast-forwarded 1 commit"]
 
 
+@pytest.mark.parametrize(
+    ("prepare", "said"),
+    [
+        ([], "origin/main tracks .env"),
+        (
+            [("commit", "-q", "--allow-empty", "-m", "mine")],
+            "diverged: 1 ahead, 2 behind: origin/main tracks .env",
+        ),
+        ([("switch", "-q", "-c", "side"), ("branch", "-q", "-D", "main")], "main tracks .env"),
+    ],
+    ids=["fast-forward", "rebase", "creating the trunk"],
+)
+def test_a_tag_named_like_the_remote_branch_does_not_hide_what_would_be_replaced(
+    workspace: Path, remote: Path, prepare: list[tuple[str, ...]], said: str
+):
+    """What is in the way is asked of the commit that is going to be checked out.
+
+    origin's main has begun to track .env, and the tag sits on a commit that
+    does not have it. Asked of the tag, nothing is in the way, and the local
+    .env goes: it is ignored here, so no commit and no stash has it.
+    """
+    repo = workspace / "repo"
+    commit(repo, ".gitignore", ".env\n")
+    git(repo, "push", "-q", "origin", "main")
+    tag_the_remote_like_its_own_branch(remote, workspace)
+    other = workspace / "other"
+    git(other, "switch", "-q", "main")
+    (other / ".env").write_text("SECRET=theirs\n", encoding="utf-8")
+    git(other, "add", "-f", ".env")
+    git(other, "commit", "-q", "-m", "track .env")
+    git(other, "push", "-q", "origin", "main")
+    git(repo, "fetch", "-q", "origin")
+    assert ".env" in git(repo, "ls-tree", "--name-only", "refs/remotes/origin/main").split()
+    assert ".env" not in git(repo, "ls-tree", "--name-only", "refs/tags/origin/main").split()
+    for step in prepare:
+        git(repo, *step)
+    (repo / ".env").write_text("SECRET=mine, and the only copy\n", encoding="utf-8")
+
+    actions = gt.sync_repo(repo, "repo", config(sync={"diverged": "rebase"}), run())
+
+    assert (repo / ".env").read_text(encoding="utf-8") == "SECRET=mine, and the only copy\n"
+    assert [(a.detail, a.skipped) for a in actions if a.kind != "fetch"] == [
+        (f"{said}, which is ignored here and would be replaced", True)
+    ]
+
+
 # --------------------------------------------------------------------------- #
 # branch pruning
 # --------------------------------------------------------------------------- #
